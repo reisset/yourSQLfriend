@@ -1,9 +1,10 @@
 CHANGELOG
 
-### v3.18.0 - Evidence integrity & query hardening (Dec 2026)
+### v3.18.0 - Evidence integrity, query hardening & a faster model loop (Dec 2026)
 
-Tier 1 of the Dec 2026 architecture review: correctness and security bugs,
-each reproduced first, then fixed and covered by regression tests.
+Tiers 1 and 2 of the Dec 2026 architecture review. Every bug was
+reproduced first, then fixed and covered by regression tests; every speed
+claim below was measured against qwen3.8-27B in LM Studio.
 
 #### Silent wrong answers
 - **Misspelled quoted columns no longer return garbage.** SQLite's "double-
@@ -47,12 +48,48 @@ each reproduced first, then fixed and covered by regression tests.
 - **Auto-correction uses the chat's provider.** It read a session key nothing
   ever set, so Ollama users' corrections always went to LM Studio.
 
+#### Speed: a faster model loop
+Local providers reuse their KV cache only for an identical prompt prefix,
+so prompt assembly is now designed around that.
+- **Auto-correction continues the chat instead of starting over.** A failed
+  query's correction is the chat's own prompt (same system prompt, schema
+  and history) plus one turn with the sqlite error, so the provider skips
+  re-reading everything. 40-table schema: 9.6s → 2.7s (fast mode), 8.5s →
+  4.6s (thorough). The model now also sees the user's actual question; the
+  old standalone prompt only showed it the failed SQL.
+- **Corrections can be stopped and are never cut off by a fixed timeout.**
+  They stream internally, so Stop aborts them mid-generation; the old 30s
+  total cap failed every correction on hardware that needed longer.
+- **Fast / Thorough reasoning setting** (settings popover). Fast turns
+  thinking off for reasoning models (LM Studio `reasoning_effort: "none"`,
+  Ollama `think: false`; other switches were tested and are ignored):
+  15.7s → 9.0s on a typical answer. Thorough (default) keeps the model's
+  thinking. Corrections reuse the chat's mode, because switching modes
+  changes the prompt template and loses the cache.
+- **History is trimmed in steps of 10** instead of sliding by one message
+  per turn, which changed the whole history after the system prompt on
+  every turn once a conversation passed 20 messages.
+- **Query-outcome previews stay put.** Each result keeps its ≤3-row preview
+  instead of only the latest one, so earlier messages no longer change
+  every turn: 2.93s → 2.49s time-to-first-token per turn.
+- **Search All Tables scans each table once** instead of once per column:
+  5.2× faster on a 16-column, 300k-row table.
+
+#### Data handling
+- **Upload copies are content-addressed** (`<sha256 prefix>_<name>`). Two
+  different evidence files with the same name (msgstore.db from two
+  phones) used to overwrite each other's copy, so an open session could
+  silently query the other device's data under the first file's hash.
+- **The test suite no longer touches real user data.** An upload test
+  named evidence.csv deleted the user's own uploads/evidence.db; every
+  test now runs against a temporary uploads folder.
+
 #### Requirements
 - **Python 3.12+ is now required** (3.10 reached end-of-life in Oct 2026;
   the quoted-identifier fix needs sqlite3's `setconfig`). Users on an older
   Python stay on v3.17.1 until they upgrade Python and reinstall.
 - **pandas removed:** about 120 MB less to install, faster startup.
-- 52 new regression tests (316 total).
+- 73 new regression tests (337 total).
 
 ### v3.17.1 - Lost user messages no longer poison the conversation (Jul 2026)
 

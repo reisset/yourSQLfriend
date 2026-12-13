@@ -6,7 +6,7 @@
 
 import { state } from './state.js';
 import { initTheme, toggleTheme, showAlertModal, showConfirmModal, downloadBlob, fetchJson, toggleSettingsPopover, renderQueryHistory } from './ui.js';
-import { initProviderSelector, initModelSelector } from './providers.js';
+import { initProviderSelector, initModelSelector, initReasoningSelector } from './providers.js';
 import { sendMessage, stopGeneration } from './chat.js';
 import { uploadFile, handleFiles, handleDrop } from './upload.js';
 import { showSearchModal } from './search.js';
@@ -72,6 +72,7 @@ if (settingsBtn) {
 
 // --- LLM Provider Initialization ---
 initProviderSelector();
+initReasoningSelector();
 initModelSelector();
 
 // --- Keyboard Shortcuts ---

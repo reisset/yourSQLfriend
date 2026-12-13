@@ -258,6 +258,16 @@
             </div>
 
             <div class="settings-section">
+                <div class="settings-sec-head"><span class="micro">Reasoning</span></div>
+                <label for="reasoning-select" class="visually-hidden">Reasoning mode</label>
+                <select id="reasoning-select" class="provider-select"
+                        title="Reasoning models (e.g. qwen3) can think before answering. Fast skips thinking: roughly half the wait, slightly less careful SQL.">
+                    <option value="thorough">Thorough · model thinks first</option>
+                    <option value="fast">Fast · answer directly</option>
+                </select>
+            </div>
+
+            <div class="settings-section">
                 <div class="settings-sec-head"><span class="micro">Database</span></div>
                 <button type="button" id="replace-db-button" class="sidebar-button replace-db">
                     <span>Replace database</span>

@@ -3,6 +3,7 @@
 export const state = {
     databaseLoaded: false,
     currentProvider: 'lmstudio',
+    reasoningMode: 'thorough', // 'thorough' | 'fast' — persisted in localStorage
     ollamaAvailable: false,
     selectedOllamaModel: null,
     statusCheckInterval: null,

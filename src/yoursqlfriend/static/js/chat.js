@@ -385,7 +385,8 @@ export async function sendMessage() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message: message,
-                provider: state.currentProvider
+                provider: state.currentProvider,
+                reasoning: state.reasoningMode
             }),
             signal: controller.signal
         });

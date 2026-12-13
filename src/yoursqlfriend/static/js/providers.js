@@ -187,6 +187,21 @@ export function initProviderSelector() {
     });
 }
 
+// Reasoning mode (Fast / Thorough): sent with every chat request; the
+// backend reuses it for that answer's SQL correction rounds.
+export function initReasoningSelector() {
+    const select = document.getElementById('reasoning-select');
+    if (!select) return;
+    let saved = null;
+    try { saved = localStorage.getItem('reasoningMode'); } catch (e) { /* private browsing */ }
+    if (saved === 'fast' || saved === 'thorough') state.reasoningMode = saved;
+    select.value = state.reasoningMode;
+    select.addEventListener('change', (e) => {
+        state.reasoningMode = e.target.value;
+        try { localStorage.setItem('reasoningMode', state.reasoningMode); } catch (err) { /* private browsing */ }
+    });
+}
+
 export function initModelSelector() {
     const modelSelect = document.getElementById('ollama-model-select');
     if (!modelSelect) return;

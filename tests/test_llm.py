@@ -13,7 +13,7 @@ import yoursqlfriend.llm as llm_module
 from yoursqlfriend.llm import (
     get_provider_config, _build_llm_payload, _extract_llm_content,
     build_schema_context, build_system_prompt, build_error_correction_prompt,
-    call_llm_non_streaming, stream_llm_response, resolve_ollama_model,
+    call_llm_collect, stream_llm_response, resolve_ollama_model,
     resolve_lmstudio_model, resolve_provider_model,
     extract_sql_from_response, build_llm_messages,
     get_lmstudio_context_length, get_ollama_context_length, get_context_window,
@@ -632,34 +632,69 @@ class TestExtractSqlFromResponse:
         assert extract_sql_from_response('```sql\n\n```') is None
 
 
-# --- Non-streaming LLM Call (mocked) ---
+# --- Correction call: streamed internally, collected, cancellable ---
 
-class TestCallLLMNonStreaming:
+class TestCallLLMCollect:
     @patch('yoursqlfriend.llm.requests.post')
     def test_lmstudio_success(self, mock_post):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {'choices': [{'message': {'content': 'SELECT 1'}}]}
-        mock_resp.raise_for_status = MagicMock()
-        mock_post.return_value = mock_resp
-
-        result = call_llm_non_streaming([{'role': 'user', 'content': 'hi'}], provider='lmstudio')
-        assert result == 'SELECT 1'
+        mock_post.return_value = _make_stream_mock([
+            b'data: {"choices": [{"delta": {"reasoning_content": "hmm"}}]}',
+            b'data: {"choices": [{"delta": {"content": "SELECT "}}]}',
+            b'data: {"choices": [{"delta": {"content": "1"}}]}',
+            b'data: [DONE]',
+        ])
+        result = call_llm_collect([{'role': 'user', 'content': 'hi'}], provider='lmstudio')
+        assert result == 'SELECT 1'  # thinking excluded from the answer
 
     @patch('yoursqlfriend.llm.requests.post')
     def test_ollama_success(self, mock_post):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {'message': {'content': 'SELECT 2'}}
-        mock_resp.raise_for_status = MagicMock()
-        mock_post.return_value = mock_resp
-
-        result = call_llm_non_streaming([{'role': 'user', 'content': 'hi'}], provider='ollama')
+        mock_post.return_value = _make_stream_mock([
+            b'{"message": {"thinking": "x", "content": ""}, "done": false}',
+            b'{"message": {"content": "SELECT 2"}, "done": false}',
+            b'{"message": {"content": ""}, "done": true}',
+        ])
+        result = call_llm_collect([{'role': 'user', 'content': 'hi'}], provider='ollama', model='m')
         assert result == 'SELECT 2'
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_answer_left_in_reasoning_content_is_used(self, mock_post):
+        """LM Studio reasoning models sometimes finish with empty content and
+        the real answer in reasoning_content — keep that fallback."""
+        mock_post.return_value = _make_stream_mock([
+            b'data: {"choices": [{"delta": {"reasoning_content": "{\\"sql\\": \\"SELECT 3\\"}"}}]}',
+            b'data: [DONE]',
+        ])
+        result = call_llm_collect([{'role': 'user', 'content': 'hi'}], provider='lmstudio')
+        assert json.loads(result) == {'sql': 'SELECT 3'}
 
     @patch('yoursqlfriend.llm.requests.post')
     def test_connection_error_returns_empty(self, mock_post):
         mock_post.side_effect = Exception("Connection refused")
-        result = call_llm_non_streaming([{'role': 'user', 'content': 'hi'}])
-        assert result == ''
+        assert call_llm_collect([{'role': 'user', 'content': 'hi'}]) == ''
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_provider_error_frame_returns_empty(self, mock_post):
+        mock_post.return_value = _make_stream_mock([b'data: {"error": {"message": "boom"}}'])
+        assert call_llm_collect([{'role': 'user', 'content': 'hi'}], provider='lmstudio') == ''
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_cancel_raises_query_interrupted(self, mock_post):
+        import threading
+        from yoursqlfriend.database import QueryInterrupted
+        cancel = threading.Event()
+        cancel.set()
+        mock_post.return_value = _make_stream_mock([b'data: {"choices": [{"delta": {"content": "x"}}]}'])
+        with pytest.raises(QueryInterrupted):
+            call_llm_collect([{'role': 'user', 'content': 'hi'}], provider='lmstudio', cancel_event=cancel)
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_no_fixed_total_timeout(self, mock_post):
+        """The old 30s total cap failed every correction on slow hardware; the
+        only limit now is provider silence (connect, read) like the chat stream."""
+        mock_post.return_value = _make_stream_mock([b'data: [DONE]'])
+        call_llm_collect([{'role': 'user', 'content': 'hi'}], provider='lmstudio')
+        assert mock_post.call_args.kwargs['timeout'] == (3.05, llm_module.LLM_STREAM_READ_TIMEOUT)
+        assert mock_post.call_args.kwargs['stream'] is True
 
 
 # --- stream_llm_response SSE output ---
@@ -1000,7 +1035,7 @@ class TestBuildLlmMessages:
         messages = build_llm_messages([self._user(), self._assistant('Here is the query.', 0)])
         assert messages[1]['content'].endswith('[Query outcome: 0 rows returned]')
 
-    def test_latest_gets_preview_older_gets_count_only(self):
+    def test_every_result_keeps_its_preview(self):
         history = [
             self._user(),
             self._assistant('First query.', 2, preview=[{'id': 1, 'name': 'Alice'}]),
@@ -1009,11 +1044,20 @@ class TestBuildLlmMessages:
         ]
         messages = build_llm_messages(history)
         assert '[Query outcome: 2 rows returned]' in messages[1]['content']
-        assert '<<UNTRUSTED_DATA' not in messages[1]['content']
+        assert 'id=1 | name=Alice' in messages[1]['content']
         assert '[Query outcome: 1 rows returned]' in messages[3]['content']
-        assert '<<UNTRUSTED_DATA' in messages[3]['content']
         assert 'id=2 | name=Bob' in messages[3]['content']
-        assert '<<END_UNTRUSTED_DATA>>' in messages[3]['content']
+        for m in (messages[1], messages[3]):
+            assert m['content'].count('<<END_UNTRUSTED_DATA>>') == 1
+
+    def test_earlier_turns_render_identically_after_new_results(self):
+        """Prompt-cache stability: adding a turn must not change how earlier
+        messages render, or the provider re-reads the history every turn."""
+        history = [self._user(), self._assistant('First query.', 2, preview=[{'id': 1}])]
+        before = build_llm_messages(history)
+        history += [{'role': 'user', 'content': 'next'}, self._assistant('Second.', 1, preview=[{'id': 2}])]
+        after = build_llm_messages(history)
+        assert after[:len(before)] == before
 
     def test_preview_cells_neutralised(self):
         """A malicious result value can't close the untrusted-data fence."""
@@ -1120,3 +1164,44 @@ class TestDoubleQuoteGuidance:
             'no such column: "sent" - should this be a string literal in single-quotes?',
             'SELECT * FROM m WHERE status = "sent"', '')
         assert "write string values in single quotes" in prompt
+
+
+# --- v3.18.0 Tier 2: reasoning mode + correction turn -----------------------
+
+class TestReasoningPayload:
+    def test_fast_disables_thinking_lmstudio(self):
+        """Only reasoning_effort "none" actually disables thinking in LM Studio
+        (enable_thinking=false, "low" and /no_think were ignored, Dec 2026)."""
+        payload = _build_llm_payload(get_provider_config('lmstudio', 'm'), [], stream=True, reasoning='fast')
+        assert payload['reasoning_effort'] == 'none'
+
+    def test_fast_disables_thinking_ollama(self):
+        payload = _build_llm_payload(get_provider_config('ollama', 'm'), [], stream=True, reasoning='fast')
+        assert payload['think'] is False
+
+    @pytest.mark.parametrize('provider', ['lmstudio', 'ollama'])
+    def test_thorough_leaves_model_default(self, provider):
+        payload = _build_llm_payload(get_provider_config(provider, 'm'), [], stream=True, reasoning='thorough')
+        assert 'reasoning_effort' not in payload and 'think' not in payload
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_stream_passes_reasoning(self, mock_post):
+        mock_post.return_value = _make_stream_mock([b'data: [DONE]'])
+        list(stream_llm_response([{'role': 'user', 'content': 'q'}], provider='lmstudio', reasoning='fast'))
+        assert mock_post.call_args.kwargs['json']['reasoning_effort'] == 'none'
+
+
+class TestCorrectionTurn:
+    def test_first_round(self):
+        from yoursqlfriend.llm import build_correction_turn
+        turn = build_correction_turn('no such column: nme', 'SELECT nme FROM users')
+        assert turn['role'] == 'user'
+        assert 'your last answer failed' in turn['content']
+        assert 'no such column: nme' in turn['content'] and 'SELECT nme FROM users' in turn['content']
+        assert 'misspelled' in turn['content']          # targeted hint
+        assert '"sql"' in turn['content']               # JSON output instruction
+
+    def test_later_round(self):
+        from yoursqlfriend.llm import build_correction_turn
+        turn = build_correction_turn('no such table: x', 'SELECT * FROM x', first_round=False)
+        assert 'failed too' in turn['content']

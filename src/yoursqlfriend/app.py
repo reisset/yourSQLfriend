@@ -37,10 +37,10 @@ from yoursqlfriend.database import (
     QueryInterrupted, QUERY_TIMEOUT_SECONDS, is_authorizer_denial,
 )
 from yoursqlfriend.llm import (
-    LLM_API_URL, OLLAMA_URL, OLLAMA_MODEL,
+    LLM_API_URL, OLLAMA_URL, OLLAMA_MODEL, REASONING_MODES, DEFAULT_REASONING,
     check_llm_available, check_ollama_available, resolve_provider_model,
     build_schema_context, build_system_prompt, build_error_correction_prompt,
-    call_llm_non_streaming, stream_llm_response, extract_sql_from_response,
+    build_correction_turn, call_llm_collect, stream_llm_response, extract_sql_from_response,
     build_llm_messages, get_context_window,
 )
 
@@ -189,7 +189,35 @@ KNOWN_PROVIDERS = ('lmstudio', 'ollama')
 
 # --- Constants ---
 MAX_HISTORY_MESSAGES = 20
+# The history window is trimmed in steps of this many messages instead of
+# sliding by one per turn. A one-message slide changed everything after the
+# system prompt on every turn, so the provider re-read the whole history each
+# time; stepped trimming keeps the prompt prefix byte-identical (cacheable)
+# for HISTORY_TRIM_STEP turns at a time. The window holds between
+# MAX_HISTORY_MESSAGES - HISTORY_TRIM_STEP + 1 and MAX_HISTORY_MESSAGES.
+HISTORY_TRIM_STEP = 10
 MAX_STORED_MESSAGES = 100
+
+
+def history_window(chat_history):
+    """The slice of stored history sent to the model (see HISTORY_TRIM_STEP)."""
+    excess = len(chat_history) - MAX_HISTORY_MESSAGES
+    if excess <= 0:
+        return chat_history
+    start = -(-excess // HISTORY_TRIM_STEP) * HISTORY_TRIM_STEP  # round up to a step
+    return chat_history[start:]
+
+
+def build_chat_messages(chat_history, schema_context):
+    """System prompt + windowed, annotated history — the exact prefix shared by
+    the chat turn and its SQL correction rounds (so they hit the same cache)."""
+    return ([{"role": "system", "content": build_system_prompt(schema_context)}]
+            + build_llm_messages(history_window(chat_history)))
+
+
+def _session_reasoning():
+    mode = session.get('reasoning')
+    return mode if mode in REASONING_MODES else DEFAULT_REASONING
 
 
 # --- Windows file-lock helpers ---
@@ -349,8 +377,7 @@ def upload_file():
     secure_name = secure_filename(original_filename)
     if not secure_name:
         secure_name = f"upload_{uuid.uuid4().hex[:8]}{file_ext}"
-    temp_filepath = os.path.join(UPLOAD_FOLDER, f"temp_{secure_name}")
-    final_filepath = os.path.join(UPLOAD_FOLDER, secure_name)
+    temp_filepath = os.path.join(UPLOAD_FOLDER, f"temp_{uuid.uuid4().hex[:8]}_{secure_name}")
 
     try:
         # Save uploaded file to temp location
@@ -360,6 +387,12 @@ def upload_file():
         # === HASHING PHASE ===
         file_hash = calculate_file_hash(temp_filepath)
         logger.info(f"SHA256: {file_hash}")
+
+        # Copies are content-addressed: two different evidence files with the
+        # same name (msgstore.db from two phones) must never overwrite each
+        # other — a session still pointing at the old path would silently
+        # query the other device's data under the first file's hash.
+        final_filepath = os.path.join(UPLOAD_FOLDER, f"{file_hash[:12]}_{secure_name}")
 
         # === FORMAT-SPECIFIC PROCESSING ===
         schema = {}
@@ -491,6 +524,11 @@ def chat_stream():
         # Remembered for /execute_sql's auto-correction, which has no provider
         # in its request — without this it always fell back to LM Studio.
         session['llm_provider'] = provider
+    if data.get('reasoning') in REASONING_MODES:
+        # Corrections reuse the chat's mode: switching modes changes the
+        # rendered prompt and throws away the provider's prompt cache.
+        session['reasoning'] = data['reasoning']
+    reasoning = _session_reasoning()
     db_filepath = session.get('db_filepath')
     chat_history = session.get('chat_history', [])
 
@@ -537,19 +575,17 @@ def chat_stream():
     session['chat_history'] = chat_history
     session.modified = True
 
-    # Build messages for LLM: cap history length, strip metadata, and annotate
-    # prior assistant turns with their query outcomes (see build_llm_messages).
-    system_prompt = build_system_prompt(schema_context)
-    recent_history = chat_history[-MAX_HISTORY_MESSAGES:]
-    messages_to_send = [{"role": "system", "content": system_prompt}] + build_llm_messages(recent_history)
-    logger.info(f"Messages to send count: {len(messages_to_send)}")
+    # Build messages for LLM: windowed history, metadata stripped, prior
+    # assistant turns annotated with their query outcomes.
+    messages_to_send = build_chat_messages(chat_history, schema_context)
+    logger.info(f"Messages to send count: {len(messages_to_send)} (reasoning: {reasoning})")
 
     # Stream based on provider
     model = resolve_provider_model(provider, session.get('ollama_model'))
     if model:
         logger.info(f"Using {provider} model: {model}")
     return Response(
-        stream_with_context(stream_llm_response(messages_to_send, provider, model)),
+        stream_with_context(stream_llm_response(messages_to_send, provider, model, reasoning=reasoning)),
         content_type='text/event-stream',
         headers={
             'Cache-Control': 'no-cache',
@@ -688,33 +724,41 @@ def _execute_sql(data, cancel_event):
             return jsonify({'error': AUTHORIZER_DENIED_MESSAGE}), 403
         logger.warning(f"SQL Execution Error (will attempt correction): {e} | Query: {sql_query}")
 
-        # Auto-correction: bounded execution-feedback loop. Each round feeds the
-        # latest sqlite error back to the LLM; earlier attempts are listed in the
-        # prompt so the model doesn't resubmit a known failure.
+        # Auto-correction: bounded execution-feedback loop, run as a
+        # continuation of the chat itself — same system prompt (schema with
+        # samples), same history, same reasoning mode — so the provider's
+        # prompt cache is reused and the model still sees the user's
+        # question. Each round appends the model's attempt and the new sqlite
+        # error, so it never loses track of what already failed.
         try:
-            # Samples included: wrong value/format assumptions (dates, enum codes)
-            # are a top failure cause, and samples are what fixes them.
-            schema_context, _ = build_schema_context(db_filepath, include_samples=True)
+            schema_context = session.get('schema_context_cache') or build_schema_context(db_filepath)[0]
             provider = session.get('llm_provider', LLM_PROVIDER)
             model = resolve_provider_model(provider, session.get('ollama_model'))
+            reasoning = _session_reasoning()
+
+            if chat_history and chat_history[-1].get('role') == 'assistant':
+                messages = build_chat_messages(chat_history, schema_context)
+                messages.append(build_correction_turn(str(e), sql_query))
+            else:
+                # No answer turn to continue (e.g. the save failed): standalone
+                # prompt, but under the same system prompt as the chat.
+                messages = [
+                    {"role": "system", "content": build_system_prompt(schema_context)},
+                    {"role": "user", "content": build_error_correction_prompt(
+                        str(e), sql_query, '', structured=True)},
+                ]
 
             attempted = [sql_query]
-            failed_sql, last_error = sql_query, e
 
             for round_num in range(1, MAX_SQL_CORRECTION_ROUNDS + 1):
                 if cancel_event.is_set():
                     raise QueryInterrupted('cancelled')
-                correction_prompt = build_error_correction_prompt(
-                    str(last_error), failed_sql, schema_context,
-                    structured=True, attempted_sql=attempted[:-1])
-                messages = [
-                    {"role": "system", "content": "You are a SQL correction assistant. Return a JSON object with a single key 'sql' containing the corrected query."},
-                    {"role": "user", "content": correction_prompt}
-                ]
 
-                # Request constrained JSON output so the SQL is always extractable.
-                llm_response = call_llm_non_streaming(messages, provider=provider, model=model,
-                                                      use_structured_output=True)
+                # Constrained JSON output so the SQL is always extractable;
+                # streamed internally so Stop can abort it mid-generation.
+                llm_response = call_llm_collect(messages, provider=provider, model=model,
+                                                use_structured_output=True, reasoning=reasoning,
+                                                cancel_event=cancel_event)
 
                 # Primary: parse the structured JSON response {"sql": "..."}
                 corrected_sql = None
@@ -753,7 +797,8 @@ def _execute_sql(data, cancel_event):
                         raise ValueError(f"Corrected SQL blocked by authorizer: {round_error}") from None
                     logger.warning(f"Correction round {round_num} failed: {round_error} | Query: {corrected_sql}")
                     attempted.append(corrected_sql)
-                    failed_sql, last_error = corrected_sql, round_error
+                    messages.append({'role': 'assistant', 'content': llm_response})
+                    messages.append(build_correction_turn(str(round_error), corrected_sql, first_round=False))
                     continue
 
                 logger.info(f"Corrected SQL executed successfully (round {round_num}). Rows returned: {len(results_dict)}")
@@ -782,6 +827,9 @@ def _execute_sql(data, cancel_event):
 # Per-column cap for Search All Tables: bounds memory and scan work on huge
 # DBs (previously unbounded DISTINCT + fetchall could buffer millions of rows).
 SEARCH_MAX_VALUES_PER_COLUMN = 200
+# Matching rows read per table in the one-pass scan; beyond this the result
+# is flagged `capped` (a very common term would otherwise stream every row).
+SEARCH_MAX_ROWS_PER_TABLE = 20_000
 
 
 def _escape_like_term(term):
@@ -832,51 +880,57 @@ def search_all_tables():
                 if not all_columns:
                     continue
 
-                table_matches = {'total_matches': 0, 'columns': {}}
-
-                for col in all_columns:
-                    try:
-                        # LIKE with escaped metacharacters = literal substring
-                        # match ('%'/'_' in the term no longer act as wildcards).
-                        # LIKE is ASCII case-insensitive, so it over-selects
-                        # candidates; the Python check below applies exact-case
-                        # (or full unicode-insensitive) matching. This replaced
-                        # a GLOB branch whose '*?[' metacharacters corrupted
-                        # case-sensitive searches.
-                        query = (
-                            f'SELECT DISTINCT "{col}" FROM "{table}" '
-                            f"WHERE \"{col}\" LIKE ? ESCAPE '\\' LIMIT ?"
-                        )
-                        params = [f'%{_escape_like_term(search_term)}%',
-                                  SEARCH_MAX_VALUES_PER_COLUMN + 1]
-
-                        cursor.execute(query, params)
-                        rows = cursor.fetchall()
-                        if len(rows) > SEARCH_MAX_VALUES_PER_COLUMN:
-                            rows = rows[:SEARCH_MAX_VALUES_PER_COLUMN]
-                            capped = True
-
-                        matched_values = []
-                        for row in rows:
-                            val = row[0]
-                            if val is not None:
+                # ONE scan per table: every column is tested in a single
+                # WHERE … OR … pass. The old per-column DISTINCT queries read
+                # each table once per column (20 columns = 20 full scans).
+                # LIKE with escaped metacharacters = literal substring match
+                # ('%'/'_' in the term are not wildcards). LIKE is ASCII
+                # case-insensitive, so it over-selects candidates; the Python
+                # check below applies exact-case (or full unicode-insensitive)
+                # matching per cell.
+                where = ' OR '.join(f"\"{col}\" LIKE ?1 ESCAPE '\\'" for col in all_columns)
+                select = ', '.join(f'"{col}"' for col in all_columns)
+                pattern = f'%{_escape_like_term(search_term)}%'
+                distinct = {col: {} for col in all_columns}  # insertion-ordered sets
+                try:
+                    cursor.execute(f'SELECT {select} FROM "{table}" WHERE {where}', (pattern,))
+                    rows_read = 0
+                    budget_hit = False
+                    while not budget_hit:
+                        batch = cursor.fetchmany(500)
+                        if not batch:
+                            break
+                        for row in batch:
+                            if rows_read >= SEARCH_MAX_ROWS_PER_TABLE:
+                                budget_hit = capped = True  # matching rows remain unread
+                                break
+                            rows_read += 1
+                            for col, val in zip(all_columns, row, strict=True):
+                                if val is None:
+                                    continue
                                 val_str = str(val)
                                 if case_sensitive:
                                     if search_term not in val_str:
                                         continue
                                 elif search_term.lower() not in val_str.lower():
                                     continue  # non-ASCII safety net for LIKE
-                                matched_values.append(val_str)
+                                seen = distinct[col]
+                                if val_str in seen:
+                                    continue
+                                if len(seen) >= SEARCH_MAX_VALUES_PER_COLUMN:
+                                    capped = True
+                                    continue
+                                seen[val_str] = None
+                except sqlite3.Error as e:
+                    logger.warning(f"Search error in {table}: {e}")
+                    continue
 
-                        if matched_values:
-                            # Store first 3 unique values for display, plus total count
-                            table_matches['columns'][col] = matched_values[:3]
-                            table_matches['total_matches'] += len(matched_values)
-
-                    except sqlite3.Error as e:
-                        logger.warning(f"Search error in {table}.{col}: {e}")
-                        continue
-
+                table_matches = {'total_matches': 0, 'columns': {}}
+                for col, seen in distinct.items():
+                    if seen:
+                        # First 3 unique values for display, plus total count
+                        table_matches['columns'][col] = list(seen)[:3]
+                        table_matches['total_matches'] += len(seen)
                 if table_matches['total_matches'] > 0:
                     results[table] = table_matches
 

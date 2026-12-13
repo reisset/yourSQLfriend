@@ -8,7 +8,7 @@ import time
 
 import requests
 
-from yoursqlfriend.database import get_readonly_connection, jsonsafe_value
+from yoursqlfriend.database import get_readonly_connection, jsonsafe_value, QueryInterrupted
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +52,25 @@ _context_window_cache = {}     # (provider, model or '') -> (value_or_None, expi
 # so the model learns what its SQL actually returned — 0 rows is evidence, not
 # a mystery the user has to relay by hand. Forensic-integrity note: this is
 # context only, never an auto-retry trigger (see ROADMAP.md on empty results).
-OUTCOME_PREVIEW_MAX_ROWS = 3   # preview rows shown for the most recent result
+OUTCOME_PREVIEW_MAX_ROWS = 3   # preview rows kept with every result (stable prompt prefix)
 OUTCOME_PREVIEW_MAX_COLS = 8   # cells per preview row; the rest elided with …
+
+# Reasoning ("thinking") control, chosen by the user per session:
+#   'thorough' — the model's default; reasoning models think before answering
+#   'fast'     — thinking off (LM Studio reasoning_effort "none", Ollama think:false)
+# Measured on qwen3.8-27B: fast cut a typical answer from 15.7s to 9.0s.
+# Only LM Studio's reasoning_effort "none" actually disables thinking there —
+# enable_thinking=false, "low" and /no_think were all ignored (Dec 2026).
+# The mode changes the rendered prompt template, so the SQL correction
+# rounds must use the SAME mode as the chat, or the prompt cache is lost.
+REASONING_MODES = ('thorough', 'fast')
+DEFAULT_REASONING = 'thorough'
+
+# Correction rounds stream internally so Stop can abort them; this is how
+# often the cancel flag is checked while the provider is silent.
+CORRECTION_CANCEL_POLL = 0.25  # seconds
+# Room for a reasoning model's thinking plus the short JSON answer.
+CORRECTION_MAX_TOKENS = 4096
 
 
 def check_llm_available():
@@ -231,7 +248,7 @@ def get_provider_config(provider, model=None):
 
 
 def _build_llm_payload(config, messages, stream=False, use_structured_output=False,
-                       max_tokens=None):
+                       max_tokens=None, reasoning=None):
     """Build request payload for the given provider config.
 
     use_structured_output: when True, asks the provider to return JSON
@@ -240,8 +257,12 @@ def _build_llm_payload(config, messages, stream=False, use_structured_output=Fal
     max_tokens: cap on generated tokens. Pass None (default) to omit the key
     entirely and let the server use its default — important for streaming chat
     where answers may include long explanations + multi-CTE queries. The retry
-    path passes 2048 explicitly (the corrected SQL is always short).
+    path passes CORRECTION_MAX_TOKENS explicitly.
+
+    reasoning: 'fast' turns thinking off; anything else leaves the model's
+    default (see REASONING_MODES).
     """
+    fast = reasoning == 'fast'
     # JSON schema used for constrained SQL-correction output
     _sql_schema = {
         'type': 'object',
@@ -266,6 +287,9 @@ def _build_llm_payload(config, messages, stream=False, use_structured_output=Fal
         }
         if use_structured_output:
             payload['format'] = _sql_schema
+        if fast:
+            # Ollama only rejects think:true on non-thinking models; false is safe.
+            payload['think'] = False
         return payload
 
     # LM Studio (OpenAI-compatible)
@@ -280,6 +304,8 @@ def _build_llm_payload(config, messages, stream=False, use_structured_output=Fal
         payload['model'] = config['model']
     if max_tokens is not None:
         payload['max_tokens'] = max_tokens
+    if fast:
+        payload['reasoning_effort'] = 'none'
     if stream:
         payload['mode'] = 'chat'
         payload['stream_options'] = {'include_usage': True}
@@ -477,6 +503,53 @@ def build_schema_context(db_filepath, include_samples=True):
     return notice + context, True
 
 
+def _error_hint(error_msg):
+    """Targeted guidance for a sqlite error message."""
+    error_upper = str(error_msg).upper()
+    if "SHOULD THIS BE A STRING LITERAL" in error_upper:
+        # Double-quoted string literals are disabled (database.py): "sent"
+        # means a column named sent, not the text 'sent'.
+        return ("A string value was written in double quotes. In SQLite, double quotes mean an "
+                "identifier (column/table name) — write string values in single quotes: 'value'.")
+    if "NO SUCH COLUMN" in error_upper:
+        return "Check column names against the schema — the column may be misspelled or belong to a different table."
+    if "NO SUCH TABLE" in error_upper:
+        return "Check table names against the schema — the table may be misspelled."
+    if "AMBIGUOUS COLUMN" in error_upper:
+        return "The column exists in more than one joined table — qualify it with its table name (table.column)."
+    if "MISUSE OF AGGREGATE" in error_upper:
+        return "Aggregate functions need a GROUP BY clause (or belong in HAVING, not WHERE)."
+    if "NO SUCH FUNCTION" in error_upper:
+        return "That function does not exist in SQLite — use only SQLite built-in functions (e.g. || instead of CONCAT, strftime for dates)."
+    if "SYNTAX ERROR" in error_upper or "NEAR" in error_upper:
+        return "Fix the SQLite syntax error."
+    return "Fix the error based on the message below."
+
+
+def build_correction_turn(error_msg, failed_sql, first_round=True):
+    """The user turn that asks for a corrected query, appended to the chat.
+
+    Corrections continue the conversation instead of starting a fresh
+    prompt: the provider's prompt cache already holds the system prompt,
+    schema and history, so the round starts in ~2s instead of re-reading
+    everything (measured 9.8s → 4.4s with thinking, 2.7s without, on
+    qwen3.8-27B), and the model still sees the user's actual question —
+    the old standalone prompt only showed it the failed SQL.
+    """
+    lead = ("The SQL query in your last answer failed when executed."
+            if first_round else "That corrected query failed too.")
+    return {
+        'role': 'user',
+        'content': (
+            f"{lead} {_error_hint(error_msg)}\n\n"
+            f"Error: {error_msg}\n\n"
+            f"Failed query:\n```sql\n{failed_sql}\n```\n\n"
+            "Return a JSON object with a single key \"sql\" containing a corrected SQLite query "
+            "that answers my question. Do not repeat a query that already failed. No other keys."
+        ),
+    }
+
+
 def build_error_correction_prompt(error_msg, failed_sql, schema_context, structured=False,
                                   attempted_sql=None):
     """Build a prompt to ask the LLM to correct a failed SQL query.
@@ -486,28 +559,11 @@ def build_error_correction_prompt(error_msg, failed_sql, schema_context, structu
 
     attempted_sql: earlier queries (beyond failed_sql) that already failed in
     this correction loop — listed so the model doesn't resubmit one.
+
+    Standalone form, used only when there is no chat turn to continue (see
+    build_correction_turn for the normal, cache-friendly path).
     """
-    # Classify error type for targeted guidance
-    error_upper = str(error_msg).upper()
-    if "SHOULD THIS BE A STRING LITERAL" in error_upper:
-        # Double-quoted string literals are disabled (database.py): "sent"
-        # means a column named sent, not the text 'sent'.
-        hint = ("A string value was written in double quotes. In SQLite, double quotes mean an "
-                "identifier (column/table name) — write string values in single quotes: 'value'.")
-    elif "NO SUCH COLUMN" in error_upper:
-        hint = "Check column names against the schema — the column may be misspelled or belong to a different table."
-    elif "NO SUCH TABLE" in error_upper:
-        hint = "Check table names against the schema — the table may be misspelled."
-    elif "AMBIGUOUS COLUMN" in error_upper:
-        hint = "The column exists in more than one joined table — qualify it with its table name (table.column)."
-    elif "MISUSE OF AGGREGATE" in error_upper:
-        hint = "Aggregate functions need a GROUP BY clause (or belong in HAVING, not WHERE)."
-    elif "NO SUCH FUNCTION" in error_upper:
-        hint = "That function does not exist in SQLite — use only SQLite built-in functions (e.g. || instead of CONCAT, strftime for dates)."
-    elif "SYNTAX ERROR" in error_upper or "NEAR" in error_upper:
-        hint = "Fix the SQLite syntax error."
-    else:
-        hint = "Fix the error based on the message below."
+    hint = _error_hint(error_msg)
 
     if structured:
         output_instruction = 'Return a JSON object with a single key "sql" containing the corrected SQLite query. No other keys, no explanation.'
@@ -585,22 +641,21 @@ def _format_outcome_annotation(entry, with_preview):
 
 def build_llm_messages(history):
     """Strip history entries down to {role, content} for the LLM, appending a
-    compact [Query outcome: ...] annotation to assistant messages that carry
-    result metadata. Only the most recent result gets a row preview, to bound
-    token cost; older ones get the count line only. The stored history is
+    compact [Query outcome: ...] annotation (count + ≤3-row preview) to
+    assistant messages that carry result metadata. The stored history is
     never mutated — annotations are rebuilt per request.
-    """
-    latest_result_idx = None
-    for i in range(len(history) - 1, -1, -1):
-        if history[i].get('role') == 'assistant' and 'sql_query' in history[i]:
-            latest_result_idx = i
-            break
 
+    Every result keeps its preview, so a message renders identically on every
+    later turn. (Previously only the latest result had one: each new result
+    rewrote the previous answer, breaking the provider's prompt cache from
+    that point on every single turn — measured 2.93s → 2.49s per turn on
+    qwen3.8-27B. Cost: ~160 chars per result, bounded by the history window.)
+    """
     messages = []
-    for i, entry in enumerate(history):
+    for entry in history:
         content = entry.get('content', '')
         if entry.get('role') == 'assistant' and 'sql_query' in entry:
-            annotation = _format_outcome_annotation(entry, with_preview=(i == latest_result_idx))
+            annotation = _format_outcome_annotation(entry, with_preview=True)
             content = f"{content}\n\n{annotation}"
         messages.append({'role': entry['role'], 'content': content})
     # Never send an assistant turn before the first user turn: qwen chat
@@ -652,24 +707,71 @@ Assistant: "Based on the schema, **orders** links to **customers** via CustomerI
 {schema_context}"""
 
 
-def call_llm_non_streaming(messages, provider='lmstudio', model=None, use_structured_output=False):
-    """Make a non-streaming LLM call and return the response text. Used for SQL retry.
+def call_llm_collect(messages, provider='lmstudio', model=None, use_structured_output=False,
+                     reasoning=None, cancel_event=None):
+    """Run one LLM call to completion and return its answer text (thinking
+    excluded). Used for the SQL correction rounds.
 
-    When use_structured_output=True the response will be JSON {"sql": "..."} if the
-    provider supports grammar-constrained generation (both LM Studio and Ollama do).
+    Streams internally, for two reasons: cancel_event (the Stop button) is
+    honoured within CORRECTION_CANCEL_POLL seconds — closing the stream also
+    stops generation at the provider — and the only timeout is provider
+    silence (LLM_STREAM_READ_TIMEOUT), not a fixed total: the old 30s cap
+    failed every correction on hardware that needs longer to think.
+
+    Returns '' on provider errors (the caller treats that as "no correction").
+    Raises QueryInterrupted('cancelled') when cancel_event is set.
     """
+    config = get_provider_config(provider, model)
+    payload = _build_llm_payload(config, messages, stream=True,
+                                 use_structured_output=use_structured_output,
+                                 max_tokens=CORRECTION_MAX_TOKENS, reasoning=reasoning)
+    parts = []
+    reasoning_parts = []
     try:
-        config = get_provider_config(provider, model)
-        # Cap the retry response at 2048 tokens — the corrected SQL is always short.
-        # The streaming chat path does NOT pass max_tokens so the server default applies.
-        payload = _build_llm_payload(config, messages, stream=False,
-                                     use_structured_output=use_structured_output,
-                                     max_tokens=2048)
-        r = requests.post(config['url'], headers=config['headers'], json=payload, timeout=30)
-        r.raise_for_status()
-        return _extract_llm_content(config, r.json())
+        with requests.post(config['url'], headers=config['headers'], json=payload,
+                           stream=True, timeout=config['stream_timeout']) as r:
+            r.raise_for_status()
+            for line in _iter_lines_with_keepalive(r, interval=CORRECTION_CANCEL_POLL):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise QueryInterrupted('cancelled')
+                if line is _KEEPALIVE or not line:
+                    continue
+                if config['provider'] == 'ollama':
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get('error'):
+                        logger.error(f"{config['label']} correction error: {_provider_error_message(data['error'])}")
+                        return ''
+                    parts.append(data.get('message', {}).get('content', ''))
+                    if data.get('done'):
+                        break
+                else:
+                    decoded = line.decode('utf-8')
+                    if not decoded.startswith('data: '):
+                        continue
+                    if decoded.strip() == 'data: [DONE]':
+                        break
+                    try:
+                        data = json.loads(decoded[6:])
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get('error'):
+                        logger.error(f"{config['label']} correction error: {_provider_error_message(data['error'])}")
+                        return ''
+                    for choice in data.get('choices') or []:
+                        delta = choice.get('delta') or {}
+                        parts.append(delta.get('content') or '')
+                        reasoning_parts.append(delta.get('reasoning_content') or '')
+        answer = ''.join(parts)
+        # Reasoning models served by LM Studio sometimes finish with an empty
+        # content field and the actual answer left in reasoning_content.
+        return answer if answer.strip() else ''.join(reasoning_parts)
+    except QueryInterrupted:
+        raise
     except Exception as e:
-        logger.error(f"Non-streaming LLM call failed: {e}")
+        logger.error(f"LLM correction call failed: {e}")
         return ''
 
 
@@ -678,8 +780,11 @@ _KEEPALIVE = object()
 _STREAM_END = object()
 
 
-def _iter_lines_with_keepalive(response):
+def _iter_lines_with_keepalive(response, interval=None):
     """Iterate response lines, yielding _KEEPALIVE during provider silence.
+
+    interval: seconds of silence per _KEEPALIVE (default KEEPALIVE_INTERVAL).
+    The correction path uses a short interval as a cancel-check tick.
 
     response.iter_lines() blocks while the provider is prefilling, which would
     starve the SSE stream of keep-alives exactly when they matter most. A
@@ -702,10 +807,11 @@ def _iter_lines_with_keepalive(response):
             q.put(e)
 
     threading.Thread(target=_pump, daemon=True).start()
+    tick = interval or KEEPALIVE_INTERVAL
 
     while True:
         try:
-            item = q.get(timeout=KEEPALIVE_INTERVAL)
+            item = q.get(timeout=tick)
         except queue.Empty:
             yield _KEEPALIVE
             continue
@@ -727,7 +833,7 @@ def _provider_error_message(err):
     return str(err)
 
 
-def stream_llm_response(messages_to_send, provider, model=None):
+def stream_llm_response(messages_to_send, provider, model=None, reasoning=None):
     """Stream response from LLM provider as proper SSE events.
 
     Yields framed SSE text ready for a text/event-stream response:
@@ -743,7 +849,7 @@ def stream_llm_response(messages_to_send, provider, model=None):
                           keeps proxy connections alive between slow tokens.
     """
     config = get_provider_config(provider, model)
-    payload = _build_llm_payload(config, messages_to_send, stream=True)
+    payload = _build_llm_payload(config, messages_to_send, stream=True, reasoning=reasoning)
 
     try:
         with requests.post(config['url'], headers=config['headers'], json=payload,
