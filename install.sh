@@ -192,9 +192,11 @@ install_with_uv() {
 
     if uv tool list 2>/dev/null </dev/null | grep -q "^$PACKAGE "; then
         info "Upgrading $PACKAGE..."
-        if ! uv tool upgrade "$PACKAGE" </dev/null; then
+        # --refresh-package: uv caches PyPI's package list for ~10 minutes, so
+        # without it an upgrade right after a release says "Nothing to upgrade".
+        if ! uv tool upgrade --refresh-package "$PACKAGE" "$PACKAGE" </dev/null; then
             warn "Upgrade failed - reinstalling instead..."
-            uv tool install --force --python "$PYTHON_REQUEST" "$PACKAGE" </dev/null || error "Could not upgrade $PACKAGE (see the messages above).
+            uv tool install --force --refresh-package "$PACKAGE" --python "$PYTHON_REQUEST" "$PACKAGE" </dev/null || error "Could not upgrade $PACKAGE (see the messages above).
   Check your internet connection and try again."
         fi
     else

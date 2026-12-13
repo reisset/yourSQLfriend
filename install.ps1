@@ -242,10 +242,12 @@ function Install-YourSQLfriend {
     $uvList = Get-NativeOutput -Exe "uv" -Arguments @("tool", "list")
     if ($uvList -match "(?m)^yoursqlfriend\s") {
         Write-Host "==> Upgrading $Package..." -ForegroundColor Green
-        $rc = Invoke-Native -Exe "uv" -Arguments @("tool", "upgrade", $Package)
+        # --refresh-package: uv caches PyPI's package list for ~10 minutes, so
+        # without it an upgrade right after a release says "Nothing to upgrade".
+        $rc = Invoke-Native -Exe "uv" -Arguments @("tool", "upgrade", "--refresh-package", $Package, $Package)
         if ($rc -ne 0) {
             Write-Host "    Upgrade failed - reinstalling instead..." -ForegroundColor Yellow
-            $rc = Invoke-Native -Exe "uv" -Arguments @("tool", "install", "--force", "--python", $PythonRequest, $Package)
+            $rc = Invoke-Native -Exe "uv" -Arguments @("tool", "install", "--force", "--refresh-package", $Package, "--python", $PythonRequest, $Package)
             if ($rc -ne 0) {
                 Stop-Install "Could not upgrade $Package (exit $rc). See the messages above." @(
                     "Check your internet connection (or proxy settings) and try again."

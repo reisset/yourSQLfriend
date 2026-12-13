@@ -123,8 +123,10 @@ Options: `yoursqlfriend --port 8080`, `--no-browser`, `--host 0.0.0.0`
 Re-run the install one-liner above — it upgrades an existing installation in place. Or, equivalently:
 
 ```bash
-uv tool upgrade yoursqlfriend
+uv tool upgrade --refresh-package yoursqlfriend yoursqlfriend
 ```
+
+(`--refresh-package` makes uv check PyPI right now; without it, uv may reuse a list that is up to ~10 minutes old and report "Nothing to upgrade" just after a release.)
 
 Installed with pipx before? The one-liner detects that and upgrades your pipx copy with pipx (it won't install a second copy), or run `pipx upgrade yoursqlfriend` yourself.
 
