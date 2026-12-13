@@ -69,10 +69,27 @@ export function handleDrop(e) {
     }
 }
 
+// A database may come with its write-ahead log ("msgstore.db" +
+// "msgstore.db-wal"): its newest records live there until a checkpoint.
+// The -shm file is only an index SQLite rebuilds — ignored.
+export function pickUploadFiles(files) {
+    const list = Array.from(files || []);
+    const wal = list.find(f => /-wal$/i.test(f.name)) || null;
+    const main = list.find(f => !/-(wal|shm)$/i.test(f.name)) || null;
+    if (!main && wal) {
+        return { error: 'That is a "-wal" file (a database\'s write-ahead log). Select it together with its database file.' };
+    }
+    if (list.filter(f => !/-(wal|shm)$/i.test(f.name)).length > 1) {
+        return { error: 'Select one database at a time (plus its "-wal" file, if it has one).' };
+    }
+    return { main, wal };
+}
+
 export function handleFiles(files) {
     const fileNameDisplay = document.getElementById('file-name-display');
     if (files.length > 0) {
-        fileNameDisplay.textContent = files[0].name;
+        const { main, wal } = pickUploadFiles(files);
+        fileNameDisplay.textContent = main ? (wal ? `${main.name} + ${wal.name}` : main.name) : files[0].name;
         // Auto-upload on file selection
         uploadFile();
     } else {
@@ -87,7 +104,13 @@ export function uploadFile() {
     const chatHistory = document.getElementById('chat-history');
     const welcomeScreen = document.getElementById('welcome-screen');
 
-    const file = databaseFile.files[0];
+    const picked = pickUploadFiles(databaseFile.files);
+    if (picked.error) {
+        showAlertModal('Upload Error', picked.error);
+        return;
+    }
+    const file = picked.main;
+    const walFile = picked.wal;
     if (!file) {
         showAlertModal('No File Selected', 'Please select a database file first.');
         return;
@@ -107,6 +130,7 @@ export function uploadFile() {
     const doUpload = async () => {
         const formData = new FormData();
         formData.append('database_file', file);
+        if (walFile) formData.append('wal_file', walFile);
 
         minimizeWelcomeScreen(welcomeScreen, chatHistory);
 
@@ -148,9 +172,12 @@ export function uploadFile() {
             } else {
                 state.richSchema = data.rich_schema || {};
                 appendMessage('Database loaded successfully. You can now ask questions about it.', 'bot');
+                for (const note of evidenceNotes(data.metadata || {}, file.name)) {
+                    appendMessage(note, 'bot');
+                }
                 renderSchema(data.rich_schema || data.schema);
                 updateDatabaseStatus(file.name, data.metadata);
-                fileNameDisplay.textContent = file.name;
+                fileNameDisplay.textContent = walFile ? `${file.name} + ${walFile.name}` : file.name;
                 if (data.metadata && data.metadata.hash) {
                     const ftHash = document.getElementById('ft-hash');
                     if (ftHash) ftHash.textContent = `sha256 ${data.metadata.hash.substring(0, 12)}…`;
@@ -190,6 +217,31 @@ export function uploadFile() {
     } else {
         doUpload();
     }
+}
+
+// Facts about the evidence an analyst must not miss: missing or included
+// write-ahead log, integrity problems. Shown in the conversation (and so in
+// the exported report's transcript), not as a dismissable popup.
+export function evidenceNotes(meta, filename) {
+    const notes = [];
+    if (meta.wal_hash) {
+        const frames = meta.wal_frames ?? '?';
+        notes.push(`Write-ahead log included (${frames} frame${frames === 1 ? '' : 's'}): recent records stored in ` +
+            `"${filename}-wal" are part of this analysis. WAL SHA-256 ${meta.wal_hash.substring(0, 12)}…`);
+    } else if (meta.wal_missing) {
+        notes.push(`Note: this database was saved in WAL mode. Its most recent records may still be in a ` +
+            `separate file named "${filename}-wal" next to the original, and are not in this analysis. ` +
+            `If you have that file, load the database again and select both files together.`);
+    } else if (meta.wal_ignored) {
+        notes.push('The "-wal" file was not used: this database is not in WAL mode, so SQLite never reads one.');
+    }
+    if (meta.integrity_issues && meta.integrity_issues.length) {
+        const n = meta.integrity_issues.length;
+        notes.push(`Warning: SQLite's integrity check found ${n}${n >= 20 ? '+' : ''} problem${n === 1 ? '' : 's'} ` +
+            `in this database (first: "${String(meta.integrity_issues[0]).slice(0, 120)}"). It was loaded anyway: damaged pages can ` +
+            `make results incomplete. Treat empty or short results with care.`);
+    }
+    return notes;
 }
 
 export function renderSchema(schema) {

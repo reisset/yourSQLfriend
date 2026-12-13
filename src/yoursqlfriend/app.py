@@ -5,6 +5,7 @@
 # Standard Library
 import sqlite3
 import os
+import hashlib
 import sys
 import gc
 import time
@@ -24,7 +25,6 @@ from urllib.parse import urlsplit
 
 # Flask
 from flask import Flask, render_template, request, jsonify, session, make_response, Response, stream_with_context
-from flask_session import Session
 from werkzeug.utils import secure_filename
 
 # Internal modules
@@ -34,6 +34,7 @@ from yoursqlfriend.database import (
     get_readonly_connection, execute_and_parse_query, calculate_file_hash,
     validate_upload_file, convert_csv_to_sqlite, execute_sql_file,
     build_rich_schema, jsonsafe_row,
+    sqlite_header_journal_mode, wal_frame_count, check_database_integrity,
     QueryInterrupted, QUERY_TIMEOUT_SECONDS, is_authorizer_denial,
 )
 from yoursqlfriend.llm import (
@@ -44,6 +45,7 @@ from yoursqlfriend.llm import (
     build_llm_messages, get_context_window, schema_char_budget,
 )
 from yoursqlfriend.grounding import probe_question_values, suggest_identifiers
+from yoursqlfriend.sessions import SharedSessionInterface
 
 # --- Paths ---
 
@@ -95,18 +97,13 @@ def _load_or_create_secret_key(data_dir):
 
 # --- Configuration ---
 app.secret_key = _load_or_create_secret_key(DATA_DIR)
-app.config['SESSION_TYPE'] = 'filesystem'
 app.config['SESSION_FILE_DIR'] = os.path.join(DATA_DIR, 'sessions')
-app.config['SESSION_PERMANENT'] = False
-app.config['SESSION_USE_SIGNER'] = True
 # Localhost tool: Lax blocks the session cookie on cross-site POSTs (CSRF class)
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-# Only requests that set session.modified write the session file. The Flask
-# default (True) makes flask-session rewrite the whole session on EVERY
-# request — so a read-only request (e.g. the 30s provider-status poll) that
-# loaded a stale copy can clobber a chat request's concurrent write. That
-# lost-update race silently dropped user messages from chat_history.
-app.config['SESSION_REFRESH_EACH_REQUEST'] = False
+# One shared in-memory session object per browser session, snapshotted to
+# disk (sessions.py) — concurrent requests can no longer overwrite each
+# other's changes, the race behind v3.17.1's lost user messages.
+app.session_interface = SharedSessionInterface(app.config['SESSION_FILE_DIR'])
 
 # --- Logging Setup ---
 # Ensure upload directory exists (defined early for logging)
@@ -141,8 +138,6 @@ logger.info("yourSQLfriend Forensic Analysis Tool Started")
 logger.info(f"Upload directory: {os.path.abspath(UPLOAD_FOLDER)}")
 logger.info("=" * 60)
 
-# Initialize Server-side Session
-Session(app)
 
 # --- Cross-site request hardening ---
 # Browsers attach an Origin header to cross-site POSTs. Without this guard, a
@@ -381,6 +376,16 @@ def get_version():
     """Return the application version."""
     return jsonify({'version': VERSION})
 
+SQLITE_EXTENSIONS = ('.db', '.sqlite', '.sqlite3')
+
+
+def _remove_sqlite_files(path):
+    """Remove a temp database and any -wal/-shm sidecars SQLite left beside it."""
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        if os.path.exists(path + suffix):
+            _remove_with_retry(path + suffix)
+
+
 @app.route('/upload', methods=['POST'])
 def upload_file():
     """
@@ -403,12 +408,24 @@ def upload_file():
         logger.warning(f"File validation failed: {error_msg}")
         return jsonify({'error': error_msg}), 400
 
+    # Optional write-ahead log uploaded alongside an SQLite database
+    wal_file = request.files.get('wal_file')
+    if wal_file is not None and wal_file.filename:
+        if file_ext not in SQLITE_EXTENSIONS:
+            return jsonify({'error': 'A -wal file can only accompany an SQLite database.'}), 400
+        if not wal_file.filename.lower().endswith('-wal'):
+            return jsonify({'error': 'The second file must be the database\'s "-wal" file.'}), 400
+    else:
+        wal_file = None
+
     # === UPLOAD PHASE ===
     original_filename = file.filename
     secure_name = secure_filename(original_filename)
     if not secure_name:
         secure_name = f"upload_{uuid.uuid4().hex[:8]}{file_ext}"
     temp_filepath = os.path.join(UPLOAD_FOLDER, f"temp_{uuid.uuid4().hex[:8]}_{secure_name}")
+    # SQLite finds a log by name: "<db>-wal" next to the database.
+    temp_wal_path = temp_filepath + '-wal'
 
     try:
         # Save uploaded file to temp location
@@ -419,51 +436,77 @@ def upload_file():
         file_hash = calculate_file_hash(temp_filepath)
         logger.info(f"SHA256: {file_hash}")
 
+        wal_hash = None
+        if wal_file is not None:
+            wal_file.save(temp_wal_path)
+            if wal_frame_count(temp_wal_path) is None:
+                _remove_sqlite_files(temp_filepath)
+                return jsonify({'error': 'The "-wal" file is not an SQLite write-ahead log.'}), 400
+            wal_hash = calculate_file_hash(temp_wal_path)
+            logger.info(f"WAL SHA256: {wal_hash}")
+
         # Copies are content-addressed: two different evidence files with the
         # same name (msgstore.db from two phones) must never overwrite each
         # other — a session still pointing at the old path would silently
-        # query the other device's data under the first file's hash.
-        final_filepath = os.path.join(UPLOAD_FOLDER, f"{file_hash[:12]}_{secure_name}")
+        # query the other device's data under the first file's hash. A
+        # database + log pair is its own content: the same .db uploaded
+        # without its log must not pick up the log through a shared path.
+        content_id = file_hash if not wal_hash else hashlib.sha256(
+            f"{file_hash}:{wal_hash}".encode()).hexdigest()
+        final_filepath = os.path.join(UPLOAD_FOLDER, f"{content_id[:12]}_{secure_name}")
 
         # === FORMAT-SPECIFIC PROCESSING ===
         schema = {}
+        evidence = {}  # WAL / integrity facts, reported to the user and the export
 
-        if file_ext in ['.db', '.sqlite', '.sqlite3']:
-            # SQLite database - validate integrity
+        if file_ext in SQLITE_EXTENSIONS:
+            journal_mode = sqlite_header_journal_mode(temp_filepath)
+            if journal_mode is None:
+                _remove_sqlite_files(temp_filepath)
+                return jsonify({'error': 'Invalid SQLite database: the file is not an SQLite database.'}), 400
+            evidence['journal_mode'] = journal_mode
+            if wal_hash:
+                if journal_mode == 'wal':
+                    evidence['wal_frames'] = wal_frame_count(temp_wal_path)
+                    evidence['wal_hash'] = wal_hash
+                else:
+                    # A rollback-journal database never reads a -wal file.
+                    os.remove(temp_wal_path)
+                    evidence['wal_ignored'] = True
+            elif journal_mode == 'wal':
+                evidence['wal_missing'] = True
+
+            # Read-only throughout: a read-write open merges the log INTO the
+            # copy (it would no longer match its hash) and deletes the log.
             try:
-                conn = sqlite3.connect(temp_filepath)
-                try:
+                with get_readonly_connection(temp_filepath) as conn:
                     cursor = conn.cursor()
-
-                    # Integrity check
-                    cursor.execute("PRAGMA integrity_check;")
-                    integrity = cursor.fetchone()[0]
-                    if integrity != 'ok':
-                        raise sqlite3.DatabaseError(f"Database integrity check failed: {integrity}")
-
-                    # Extract schema
                     cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-                    tables = cursor.fetchall()
-                    for table_name in tables:
-                        table_name = table_name[0]
+                    for (table_name,) in cursor.fetchall():
                         cursor.execute(f'PRAGMA table_info("{table_name}");')
-                        columns = cursor.fetchall()
-                        schema[table_name] = [column[1] for column in columns]
-                finally:
-                    conn.close()
-                    del cursor
-                    del conn
-                    gc.collect()
+                        schema[table_name] = [column[1] for column in cursor.fetchall()]
+                # Partially-corrupt evidence is still evidence: warn, don't reject.
+                issues = check_database_integrity(temp_filepath)
+                if issues:
+                    evidence['integrity_issues'] = issues
+                    logger.warning(f"Integrity check reported {len(issues)} problem(s): {issues[:3]}")
+                gc.collect()
                 logger.info(f"SQLite validated: {len(schema)} tables found")
-
-                # Move to final location (retry for Windows file lock release)
-                _replace_with_retry(temp_filepath, final_filepath)
-
             except sqlite3.Error as e:
-                _remove_with_retry(temp_filepath)
+                _remove_sqlite_files(temp_filepath)
                 logger.error(f"SQLite validation failed: {str(e)}")
                 # Exception text can carry filesystem paths — log only.
-                return jsonify({'error': 'Invalid SQLite database: the file failed integrity validation.'}), 400
+                return jsonify({'error': 'Invalid SQLite database: the file could not be read.'}), 400
+
+            # Move to final location (retry for Windows file lock release);
+            # the log moves with it, SQLite's -shm index is rebuilt on open.
+            _replace_with_retry(temp_filepath, final_filepath)
+            for suffix in ('-wal', '-shm'):
+                if os.path.exists(temp_filepath + suffix):
+                    if suffix == '-wal' and evidence.get('wal_hash'):
+                        _replace_with_retry(temp_filepath + suffix, final_filepath + suffix)
+                    else:
+                        _remove_with_retry(temp_filepath + suffix)
 
         elif file_ext == '.csv':
             # CSV file - convert to SQLite
@@ -501,6 +544,7 @@ def upload_file():
         session['original_filename'] = original_filename
         session['upload_timestamp'] = datetime.now().isoformat()
         session['file_size_bytes'] = os.path.getsize(final_filepath)
+        session['evidence'] = evidence
         session['chat_history'] = []  # Reset chat history
         # Cache schema context so build_schema_context() isn't called every message.
         # build_schema_context returns (context_str, truncated) — store both.
@@ -531,12 +575,13 @@ def upload_file():
                 'size_mb': os.path.getsize(final_filepath) / (1024*1024),
                 'tables': len(schema),
                 'schema_truncated': schema_truncated,  # True → large schema, samples omitted from LLM context
+                **evidence,
             }
         })
 
     except Exception as e:
         # Clean up on any error (retry for Windows file lock release)
-        _remove_with_retry(temp_filepath)
+        _remove_sqlite_files(temp_filepath)
         logger.error(f"Upload failed: {str(e)}", exc_info=True)
         return jsonify({'error': 'Upload processing failed due to a server error.'}), 500
 
@@ -1119,7 +1164,8 @@ def clear_stored_data():
         path = os.path.join(UPLOAD_FOLDER, name)
         if not os.path.isfile(path):
             continue
-        if active_real and os.path.realpath(path) == active_real:
+        # The active database and its -wal/-shm sidecars stay.
+        if active_real and os.path.realpath(path) in (active_real, active_real + '-wal', active_real + '-shm'):
             continue
         try:
             size = os.path.getsize(path)
@@ -1252,6 +1298,21 @@ def export_chat():
     safe_hash = html_escape(db_hash)
     hash_abbrev = (f"{db_hash[:16]}…{db_hash[-8:]}" if len(db_hash) >= 24 else db_hash)
 
+    # Write-ahead log and integrity facts recorded at upload (see /upload).
+    evidence = session.get('evidence') or {}
+    evidence_rows = ''
+    if evidence.get('wal_hash'):
+        wal_hash = html_escape(evidence['wal_hash'])
+        evidence_rows += (f'<dt>WAL SHA-256</dt><dd title="{wal_hash}">{wal_hash[:16]}…{wal_hash[-8:]} '
+                          f'({int(evidence.get("wal_frames") or 0)} frames, included)</dd>')
+    elif evidence.get('wal_missing'):
+        evidence_rows += ('<dt>WAL</dt><dd>database in WAL mode; no -wal file loaded — '
+                          'records not yet checkpointed are not in this analysis</dd>')
+    if evidence.get('integrity_issues'):
+        n = len(evidence['integrity_issues'])
+        evidence_rows += (f'<dt>Integrity</dt><dd>integrity_check reported {n} problem{"s" if n != 1 else ""}'
+                          f'{" (first 20)" if n >= 20 else ""}; results may be incomplete</dd>')
+
     header_html = f"""
     <header class="report-header">
         <div class="kicker">Forensic Report</div>
@@ -1259,6 +1320,7 @@ def export_chat():
         <dl class="meta">
             <dt>Size</dt><dd>{file_size_mb:.2f} MB</dd>
             <dt>SHA-256</dt><dd title="{safe_hash}">{html_escape(hash_abbrev)}</dd>
+            {evidence_rows}
             <dt>Uploaded</dt><dd>{upload_timestamp}</dd>
             <dt>Exported</dt><dd>{html_escape(export_timestamp)}</dd>
             <dt>Host</dt><dd>{hostname}</dd>

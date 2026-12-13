@@ -1,6 +1,6 @@
 #!/bin/bash
 # yourSQLfriend Dev Launcher — for local development from git clone
-# End users: install via 'pipx install yoursqlfriend' instead.
+# End users: use the one-line installer in README.md (uv-based) instead.
 
 set -e
 

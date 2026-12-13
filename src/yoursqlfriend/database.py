@@ -245,6 +245,60 @@ def execute_and_parse_query(db_filepath, sql_query, timeout=QUERY_TIMEOUT_SECOND
         return [jsonsafe_row(dict(row)) for row in results[:MAX_RESULT_ROWS]], truncated
 
 
+# --- Write-ahead log (WAL) evidence ---------------------------------------
+# Phones (iOS sms.db, Android msgstore.db) and browsers keep their databases
+# in WAL mode: the newest transactions live in a separate "<name>-wal" file
+# until a checkpoint merges them. Upload the main file alone and those
+# records are silently missing; open the pair read-write and SQLite merges
+# the log INTO the copy (it changed after hashing). Opened read-only, SQLite
+# reads the log in place and changes neither file.
+
+WAL_MAGIC = (0x377F0682, 0x377F0683)
+SQLITE_MAGIC = b'SQLite format 3\x00'
+
+
+def sqlite_header_journal_mode(path):
+    """'wal' or 'rollback' from the database header (bytes 18-19), None if
+    the file is not an SQLite database. A WAL-mode header means recent
+    records *may* be in a -wal file — it stays 2 after a checkpoint too."""
+    with open(path, 'rb') as f:
+        header = f.read(100)
+    if len(header) < 100 or not header.startswith(SQLITE_MAGIC):
+        return None
+    return 'wal' if 2 in (header[18], header[19]) else 'rollback'
+
+
+def wal_frame_count(path):
+    """Number of frames in a -wal file, or None if it isn't one."""
+    try:
+        with open(path, 'rb') as f:
+            header = f.read(32)
+        if len(header) < 32 or int.from_bytes(header[:4], 'big') not in WAL_MAGIC:
+            return None
+        page_size = int.from_bytes(header[8:12], 'big') or 65536
+        return (os.path.getsize(path) - 32) // (page_size + 24)
+    except OSError:
+        return None
+
+
+INTEGRITY_MAX_ISSUES = 20
+
+
+def check_database_integrity(db_filepath):
+    """[] when PRAGMA integrity_check is clean, else the first problems it
+    reports. Partially-corrupt evidence (carved, half-written, interrupted
+    extraction) is still evidence: callers warn, they don't reject."""
+    with get_readonly_connection(db_filepath) as conn:
+        rows = conn.execute(f'PRAGMA integrity_check({INTEGRITY_MAX_ISSUES});').fetchall()
+    if [r[0] for r in rows] == ['ok']:
+        return []
+    # One row can pack several newline-separated problems under a
+    # "*** in database main ***" banner: one list item per problem.
+    issues = [line.strip() for r in rows for line in str(r[0]).splitlines()
+              if line.strip() and not line.startswith('***')]
+    return issues[:INTEGRITY_MAX_ISSUES] or ['integrity check failed']
+
+
 def calculate_file_hash(filepath):
     """
     Calculate SHA256 hash of file for evidence integrity verification.

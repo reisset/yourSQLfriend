@@ -22,3 +22,13 @@ def no_context_window_probe(monkeypatch):
     result would depend on whatever model happens to be loaded)."""
     import yoursqlfriend.app as app_module
     monkeypatch.setattr(app_module, 'get_context_window', lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def isolated_session_store(tmp_path, monkeypatch):
+    """Session snapshots go to a temp dir, never the user's real data dir."""
+    import yoursqlfriend.app as app_module
+    from yoursqlfriend.sessions import SharedSessionInterface
+    sessions = tmp_path / 'isolated_sessions'
+    monkeypatch.setattr(app_module.app, 'session_interface', SharedSessionInterface(str(sessions)))
+    return sessions

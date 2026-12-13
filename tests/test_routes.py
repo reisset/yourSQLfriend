@@ -19,7 +19,6 @@ from yoursqlfriend.schema_context import SCHEMA_CONTEXT_CHAR_BUDGET
 @pytest.fixture
 def client():
     app.config['TESTING'] = True
-    app.config['SESSION_TYPE'] = 'filesystem'
     with app.test_client() as client:
         yield client
 
@@ -1012,7 +1011,9 @@ class TestCorrectionAsContinuation:
         with client.session_transaction() as sess:
             sess['schema_context_cache'] = 'SCHEMA'
             sess['schema_context_budget'] = SCHEMA_CONTEXT_CHAR_BUDGET
-            sess['chat_history'] = history
+            # a copy: the session is a live shared object (sessions.py), and
+            # the route annotates its last turn with the query result
+            sess['chat_history'] = [dict(m) for m in history]
             sess['reasoning'] = 'fast'
             sess['llm_provider'] = 'lmstudio'
 

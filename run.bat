@@ -1,6 +1,6 @@
 @echo off
 REM yourSQLfriend Dev Launcher — for local development from git clone
-REM End users: install via 'pipx install yoursqlfriend' instead.
+REM End users: use the one-line installer in README.md (uv-based) instead.
 
 setlocal
 

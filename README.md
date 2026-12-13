@@ -98,7 +98,7 @@ General chat models (the families above) are the flexible default — they expla
 
 ## 🚀 Quick Start
 
-**Prerequisite:** [Python 3.12+](https://python.org) must be installed, and your LLM must be running (see above).
+**Prerequisite:** your LLM must be running (see above). You do **not** need to install Python first — the one-line installer sets up [uv](https://docs.astral.sh/uv/), which downloads its own copy of Python if your computer doesn't have one.
 
 ### Linux / macOS
 
@@ -123,20 +123,34 @@ Options: `yoursqlfriend --port 8080`, `--no-browser`, `--host 0.0.0.0`
 Re-run the install one-liner above — it upgrades an existing installation in place. Or, equivalently:
 
 ```bash
-pipx upgrade yoursqlfriend
+uv tool upgrade yoursqlfriend
 ```
 
+Installed with pipx before? The one-liner detects that and upgrades your pipx copy with pipx (it won't install a second copy), or run `pipx upgrade yoursqlfriend` yourself.
+
+### Uninstalling
+
+```bash
+uv tool uninstall yoursqlfriend      # or, for a pipx install: pipx uninstall yoursqlfriend
+```
+
+Uninstalling leaves your data alone: query logs, saved sessions and uploaded database copies live in `~/.yourSQLfriend/` (Linux/macOS) or `%APPDATA%\.yourSQLfriend\` (Windows) — delete that folder too if you want them gone.
+
 <details>
-<summary><strong>Install with pipx (manual)</strong></summary>
+<summary><strong>Install with pipx (manual — requires Python 3.12+)</strong></summary>
+
+Already have pipx and Python 3.12+? This still works:
 
 ```bash
 pipx install yoursqlfriend
 ```
 
+Or with uv directly (no Python needed): `uv tool install --python 3.12 yoursqlfriend`
+
 </details>
 
 <details>
-<summary><strong>From source (developers)</strong></summary>
+<summary><strong>From source (developers — requires Python 3.12+)</strong></summary>
 
 ```bash
 git clone https://github.com/reisset/yourSQLfriend.git

@@ -1,5 +1,48 @@
 CHANGELOG
 
+### v3.20.0 - Complete evidence, sturdier sessions, no-Python install (Dec 2026)
+
+Tiers 4 and 5 of the Dec 2026 review.
+
+#### Write-ahead logs (WAL): no more silently missing records
+- iPhone (sms.db), Android (WhatsApp msgstore.db) and browser databases
+  keep their newest transactions in a separate "<name>-wal" file until a
+  checkpoint. Uploaded alone, those records were silently absent — no
+  error, just missing rows (reproduced first: a row living only in the log
+  disappears). You can now select the database **and its -wal file
+  together**; the log is validated, hashed separately (shown in the
+  conversation and the exported report) and read in place.
+- A database whose header says WAL mode but came without its log gets a
+  note in the conversation explaining that recent records may be missing.
+- Every open of uploaded evidence is now read-only. The old upload check
+  opened the copy read-write, which merges a WAL into the copy and deletes
+  the log — the copy would no longer match its hash.
+
+#### Partially corrupt evidence loads, with a warning
+- A failed SQLite integrity check used to reject the whole file. Carved,
+  half-written or interrupted extractions are evidence too: they now load,
+  with the integrity problems shown in the conversation and recorded in the
+  report. Files that aren't SQLite at all are still rejected.
+
+#### Sessions: one shared object, not racing copies
+- Replaced Flask-Session. It loaded a copy of your session per request and
+  wrote the whole copy back, so two overlapping requests could wipe each
+  other's changes (the v3.17.1 lost-messages bug). Every request now shares
+  one in-memory session; a snapshot on disk lets an open tab survive an app
+  restart. Three fewer dependencies (flask-session, cachelib, msgspec).
+
+#### Installers: Python no longer required
+- The one-line installers now use uv, which brings its own Python. Existing
+  pipx installs are detected and upgraded with pipx, so nothing breaks.
+  Upgrade with `uv tool upgrade yoursqlfriend` (or `pipx upgrade
+  yoursqlfriend` for pipx installs). Errors no longer close the PowerShell
+  window.
+
+#### Tests
+- 22 new tests (418 total): WAL pair upload, unchanged copies, separate
+  content addresses, garbage logs, corrupt databases, export records,
+  concurrent session writes, restart survival, forged cookies.
+
 ### v3.19.0 - Grounded in the evidence: accuracy you can measure (Dec 2026)
 
 Tier 3 of the Dec 2026 review. Built a measuring stick first, then the
