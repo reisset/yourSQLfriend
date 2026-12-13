@@ -41,8 +41,9 @@ from yoursqlfriend.llm import (
     check_llm_available, check_ollama_available, resolve_provider_model,
     build_schema_context, build_system_prompt, build_error_correction_prompt,
     build_correction_turn, call_llm_collect, stream_llm_response, extract_sql_from_response,
-    build_llm_messages, get_context_window,
+    build_llm_messages, get_context_window, schema_char_budget,
 )
+from yoursqlfriend.grounding import probe_question_values, suggest_identifiers
 
 # --- Paths ---
 
@@ -213,6 +214,36 @@ def build_chat_messages(chat_history, schema_context):
     the chat turn and its SQL correction rounds (so they hit the same cache)."""
     return ([{"role": "system", "content": build_system_prompt(schema_context)}]
             + build_llm_messages(history_window(chat_history)))
+
+
+def _schema_budget():
+    """Schema size (chars) for the model currently serving this session —
+    sized to its context window instead of a fixed 20k chars."""
+    provider = session.get('llm_provider', LLM_PROVIDER)
+    try:
+        model = (session.get('ollama_model') or OLLAMA_MODEL) if provider == 'ollama' else None
+        if provider == 'ollama' and not model:
+            model = resolve_provider_model(provider)
+        context_tokens = get_context_window(provider, model)
+    except Exception as e:  # provider down → default budget
+        logger.debug(f"Context-window lookup failed: {e}")
+        context_tokens = None
+    return schema_char_budget(context_tokens)
+
+
+def _cached_schema_context(db_filepath):
+    """The session's schema context, rebuilt when the model's budget changed
+    (a different model / context length was loaded). Stable otherwise — it
+    heads every prompt, so it must not change between turns."""
+    budget = _schema_budget()
+    cached = session.get('schema_context_cache')
+    if cached and session.get('schema_context_budget') == budget:
+        return cached
+    context, _ = build_schema_context(db_filepath, char_budget=budget)
+    session['schema_context_cache'] = context
+    session['schema_context_budget'] = budget
+    session.modified = True
+    return context
 
 
 def _session_reasoning():
@@ -473,8 +504,10 @@ def upload_file():
         session['chat_history'] = []  # Reset chat history
         # Cache schema context so build_schema_context() isn't called every message.
         # build_schema_context returns (context_str, truncated) — store both.
-        schema_context_str, schema_truncated = build_schema_context(final_filepath)
+        budget = _schema_budget()
+        schema_context_str, schema_truncated = build_schema_context(final_filepath, char_budget=budget)
         session['schema_context_cache'] = schema_context_str
+        session['schema_context_budget'] = budget
         session.modified = True
 
         logger.info(f"Database loaded successfully: {original_filename}")
@@ -552,26 +585,36 @@ def chat_stream():
 
     # Use cached schema context (built on upload), fall back to fresh build
     schema_context = ""
+    value_hints = ""
     if db_filepath:
-        schema_context = session.get('schema_context_cache', '')
-        if not schema_context:
-            try:
-                schema_context, _ = build_schema_context(db_filepath)
-                session['schema_context_cache'] = schema_context
-                session.modified = True
-            except sqlite3.Error as e:
-                logger.error(f"Database access error during schema injection: {e}")
-                return jsonify({'error': f"Database access error: {e}"}), 500
+        try:
+            schema_context = _cached_schema_context(db_filepath)
+        except sqlite3.Error as e:
+            logger.error(f"Database access error during schema injection: {e}")
+            return jsonify({'error': "Database access error: the database could not be read."}), 500
+        # Stored forms of names/numbers the question mentions ("555-201-3344"
+        # → '+15552013344'). Time-boxed; empty when the question names none.
+        try:
+            value_hints = probe_question_values(db_filepath, user_message)
+        except Exception as e:  # grounding is best-effort, never blocks a question
+            logger.warning(f"Value probe failed: {e}")
+        if value_hints:
+            logger.info(f"Value hints for question: {value_hints.count(chr(10)) - 1} lines")
 
     # Append user message to history and persist it explicitly — an in-place
     # append alone never marks the session dirty, so with implicit refresh
     # writes disabled the message would be lost and the stored history would
     # start with an assistant turn (a shape qwen chat templates hard-reject).
-    chat_history.append({
+    user_entry = {
         "role": "user",
         "content": user_message,
         "id": str(uuid.uuid4())
-    })
+    }
+    if value_hints:
+        # Kept with the turn so it renders identically on later requests
+        # (prompt-cache stability) — see build_llm_messages().
+        user_entry["value_hints"] = value_hints
+    chat_history.append(user_entry)
     session['chat_history'] = chat_history
     session.modified = True
 
@@ -731,14 +774,15 @@ def _execute_sql(data, cancel_event):
         # question. Each round appends the model's attempt and the new sqlite
         # error, so it never loses track of what already failed.
         try:
-            schema_context = session.get('schema_context_cache') or build_schema_context(db_filepath)[0]
+            schema_context = _cached_schema_context(db_filepath)
             provider = session.get('llm_provider', LLM_PROVIDER)
             model = resolve_provider_model(provider, session.get('ollama_model'))
             reasoning = _session_reasoning()
 
             if chat_history and chat_history[-1].get('role') == 'assistant':
                 messages = build_chat_messages(chat_history, schema_context)
-                messages.append(build_correction_turn(str(e), sql_query))
+                messages.append(build_correction_turn(
+                    str(e), sql_query, suggestion=suggest_identifiers(db_filepath, e)))
             else:
                 # No answer turn to continue (e.g. the save failed): standalone
                 # prompt, but under the same system prompt as the chat.
@@ -798,7 +842,9 @@ def _execute_sql(data, cancel_event):
                     logger.warning(f"Correction round {round_num} failed: {round_error} | Query: {corrected_sql}")
                     attempted.append(corrected_sql)
                     messages.append({'role': 'assistant', 'content': llm_response})
-                    messages.append(build_correction_turn(str(round_error), corrected_sql, first_round=False))
+                    messages.append(build_correction_turn(
+                        str(round_error), corrected_sql, first_round=False,
+                        suggestion=suggest_identifiers(db_filepath, round_error)))
                     continue
 
                 logger.info(f"Corrected SQL executed successfully (round {round_num}). Rows returned: {len(results_dict)}")

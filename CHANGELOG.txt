@@ -1,5 +1,60 @@
 CHANGELOG
 
+### v3.19.0 - Grounded in the evidence: accuracy you can measure (Dec 2026)
+
+Tier 3 of the Dec 2026 review. Built a measuring stick first, then the
+improvements — every claim below comes from it.
+
+#### New: an accuracy eval (`evals/`)
+- Five synthetic databases imitating real evidence files — Chrome History,
+  iOS sms.db, Android WhatsApp msgstore.db, Skype main.db, Windows
+  notification wpndatabase.db — with their real schemas, junk tables and
+  native timestamp encodings, plus 40 investigator-style questions with
+  verified answers. `run_eval.py` drives the real app pipeline (chat →
+  SQL → execution → auto-correction) against the live model.
+- qwen3.8-27B, before → after: **Fast 60% → 85%**, **Thorough 75% → 90%**.
+  Thorough also got faster (median 36.7s → 25.0s per question): grounded
+  models think less.
+
+#### The model now knows how dates are stored
+- Integer timestamp columns are recognised from their values — WebKit/Chrome,
+  Apple Cocoa (seconds and nanoseconds), Windows FILETIME, Unix s/ms/µs/ns,
+  Julian day — and the schema tells the model the exact SQLite expression
+  to convert them, with a worked example. Before, Fast mode produced dates
+  in the year 2425 and 2531, or matched nothing. Timestamp questions:
+  7/10 → 10/10.
+
+#### Names and numbers are looked up before the model writes SQL
+- "(555) 201-3344", "Marcus Webb", "ProtonMail", "invoice_2026.pdf": terms
+  like these are looked up in the database (one scan per table, time-boxed)
+  and the model is told their exact stored forms ('+15552013344',
+  'live:mwebb_77', 'mail.proton.me'). Previously it guessed — and a wrong
+  guess returns 0 rows, which reads as evidence of absence. Literal-value
+  questions: 6/7 → 7/7. Questions without such terms cost nothing.
+- A term that isn't stored literally is reported as "may be stored
+  differently", never as proof of absence.
+
+#### Bigger, smarter schema
+- Sized to the loaded model's context window instead of a fixed 20k
+  characters. A 40-table database used to lose every sample row; now all
+  40 keep them on a 50k-context model.
+- Empty tables and full-text-search shadow tables are listed by name only
+  (WhatsApp: 67 of 90 tables are empty).
+- Tables are ranked (rows, relationships, timestamps); under pressure the
+  least important lose detail first, instead of the old cut-off that
+  dropped whatever came last.
+- Trade-off: the first question on a newly loaded database reads a bigger
+  prompt (measured 28s vs 13s on a 40-table DB); follow-ups hit the prompt
+  cache (~2s) as before.
+
+#### Smarter auto-correction
+- "no such column" / "no such table" corrections now name the closest real
+  identifiers ("Closest real names: message.handle_id").
+
+#### Tests
+- 59 new tests (396 total): disjoint encoding windows, exact SQL decoding
+  for every encoding, ranked degradation, value probing, did-you-mean.
+
 ### v3.18.0 - Evidence integrity, query hardening & a faster model loop (Dec 2026)
 
 Tiers 1 and 2 of the Dec 2026 architecture review. Every bug was

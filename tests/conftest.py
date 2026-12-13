@@ -13,3 +13,12 @@ def isolated_upload_folder(tmp_path, monkeypatch):
     uploads.mkdir()
     monkeypatch.setattr(app_module, 'UPLOAD_FOLDER', str(uploads))
     return uploads
+
+
+@pytest.fixture(autouse=True)
+def no_context_window_probe(monkeypatch):
+    """The schema budget asks the provider for its context window; route tests
+    must not make real HTTP calls to localhost:1234 (slow, flaky, and the
+    result would depend on whatever model happens to be loaded)."""
+    import yoursqlfriend.app as app_module
+    monkeypatch.setattr(app_module, 'get_context_window', lambda *a, **k: None)

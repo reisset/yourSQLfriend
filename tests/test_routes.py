@@ -13,6 +13,7 @@ from yoursqlfriend.app import (
     SEARCH_MAX_VALUES_PER_COLUMN,
 )
 from yoursqlfriend.database import MAX_RESULT_ROWS
+from yoursqlfriend.schema_context import SCHEMA_CONTEXT_CHAR_BUDGET
 
 
 @pytest.fixture
@@ -389,6 +390,7 @@ class TestExecuteSQLMultiRoundCorrection:
         _load_db(client, temp_db)
         with client.session_transaction() as sess:
             sess['schema_context_cache'] = 'SCHEMA-WITH-SAMPLES-MARKER'
+            sess['schema_context_budget'] = SCHEMA_CONTEXT_CHAR_BUDGET  # built for this model
         mock_llm.return_value = '{"sql": "SELECT * FROM users"}'
 
         resp = client.post('/execute_sql', json={'sql_query': 'SELECT * FROM nonexistent_table'})
@@ -1009,6 +1011,7 @@ class TestCorrectionAsContinuation:
         ]
         with client.session_transaction() as sess:
             sess['schema_context_cache'] = 'SCHEMA'
+            sess['schema_context_budget'] = SCHEMA_CONTEXT_CHAR_BUDGET
             sess['chat_history'] = history
             sess['reasoning'] = 'fast'
             sess['llm_provider'] = 'lmstudio'

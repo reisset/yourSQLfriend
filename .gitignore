@@ -36,3 +36,8 @@ Thumbs.db
 
 # Exports
 chat_export.html
+
+# Eval fixtures (regenerate with python evals/build_fixtures.py)
+evals/fixtures/
+evals/results/
+evals/*.log

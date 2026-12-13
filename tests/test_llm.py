@@ -17,8 +17,7 @@ from yoursqlfriend.llm import (
     resolve_lmstudio_model, resolve_provider_model,
     extract_sql_from_response, build_llm_messages,
     get_lmstudio_context_length, get_ollama_context_length, get_context_window,
-    OLLAMA_MODEL, SCHEMA_CONTEXT_CHAR_BUDGET,
-    VALUE_ANNOTATION_MAX_DISTINCT, VALUE_ANNOTATION_MAX_TABLE_ROWS,
+    OLLAMA_MODEL, VALUE_ANNOTATION_MAX_DISTINCT, VALUE_ANNOTATION_MAX_TABLE_ROWS,
     OUTCOME_PREVIEW_MAX_ROWS, OUTCOME_PREVIEW_MAX_COLS,
 )
 
@@ -313,54 +312,7 @@ class TestBuildSchemaContext:
         finally:
             os.unlink(path)
 
-    def test_schema_budget_triggers_sample_drop(self):
-        """When schema exceeds SCHEMA_CONTEXT_CHAR_BUDGET, truncated=True and samples are absent."""
-        fd, path = tempfile.mkstemp(suffix='.db')
-        os.close(fd)
-        try:
-            conn = sqlite3.connect(path)
-            # Create many tables with wide rows so the schema with samples is large
-            for i in range(60):
-                conn.execute(f'CREATE TABLE tbl_{i:02d} (col_a TEXT, col_b TEXT, col_c TEXT, col_d TEXT, col_e TEXT)')
-                conn.execute(f"INSERT INTO tbl_{i:02d} VALUES ('{'x' * 40}', '{'y' * 40}', '{'z' * 40}', 'aaaa', 'bbbb')")
-            conn.commit()
-            conn.close()
-
-            context_with_samples, trunc_with = build_schema_context(path, include_samples=True)
-            if trunc_with:
-                # Budget was exceeded: samples should be absent, notice should be present
-                assert '<<UNTRUSTED_DATA' not in context_with_samples
-                assert 'Large schema' in context_with_samples
-                assert len(context_with_samples) <= SCHEMA_CONTEXT_CHAR_BUDGET + 300  # notice adds a little overhead
-            else:
-                # DB is small enough to fit — that's fine, skip the budget assertions
-                pass
-        finally:
-            os.unlink(path)
-
-    def test_schema_budget_reduces_samples_to_one_row(self):
-        """Intermediate degradation: 3 sample rows exceed the budget but 1 row per table fits."""
-        fd, path = tempfile.mkstemp(suffix='.db')
-        os.close(fd)
-        try:
-            conn = sqlite3.connect(path)
-            # 40 tables x 3 wide rows: with 3 rows/table the context blows the budget,
-            # with 1 row/table it fits comfortably.
-            for i in range(40):
-                conn.execute(f'CREATE TABLE tbl_{i:02d} (col_a TEXT, col_b TEXT, col_c TEXT, col_d TEXT, col_e TEXT)')
-                for _ in range(3):
-                    conn.execute(f"INSERT INTO tbl_{i:02d} VALUES ('{'x' * 40}', '{'y' * 40}', '{'z' * 40}', '{'w' * 40}', '{'v' * 40}')")
-            conn.commit()
-            conn.close()
-
-            context, truncated = build_schema_context(path, include_samples=True)
-            assert truncated is True
-            assert 'one row per table' in context
-            # Samples are still present (reduced, not dropped)
-            assert '<<UNTRUSTED_DATA' in context
-            assert len(context) <= SCHEMA_CONTEXT_CHAR_BUDGET
-        finally:
-            os.unlink(path)
+    # Budget behaviour (ranked degradation) lives in test_grounding.py.
 
 
 # --- Value annotations (enum grounding) ---

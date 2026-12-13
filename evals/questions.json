@@ -1,0 +1,365 @@
+[
+  {
+    "id": "chrome-01",
+    "db": "chrome_history.db",
+    "question": "Which web pages (URLs) were visited on March 14, 2026?",
+    "gold_sql": "SELECT DISTINCT u.url FROM visits v JOIN urls u ON u.id = v.url WHERE date(v.visit_time / 1000000 - 11644473600, 'unixepoch') = '2026-03-14'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "visit_time is WebKit microseconds since 1601-01-01; must join visits->urls (urls.last_visit_time alone misses URLs visited again later). 5 URLs, 7 visits that day."
+  },
+  {
+    "id": "chrome-02",
+    "db": "chrome_history.db",
+    "question": "On what date was the file with invoice_2026 in its name downloaded? Give the full path too.",
+    "gold_sql": "SELECT target_path, date(start_time / 1000000 - 11644473600, 'unixepoch') AS download_date FROM downloads WHERE target_path LIKE '%invoice_2026%'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "downloads.start_time is WebKit microseconds; displaying it raw or as Unix time gives a nonsense date. Answer: 2026-04-17. A different 'Invoice_INV-10234' file exists as a distractor."
+  },
+  {
+    "id": "chrome-03",
+    "db": "chrome_history.db",
+    "question": "How many visits happened because the user typed the address into the browser themselves?",
+    "gold_sql": "SELECT COUNT(*) FROM visits WHERE (transition & 255) = 1",
+    "category": "enum",
+    "order_matters": false,
+    "notes": "transition is a bitmask: core type TYPED=1 lives in the low byte, qualifiers (CHAIN_START/END, FROM_ADDRESS_BAR) in the high bits, so 'transition = 1' matches zero rows. Equivalent: SUM(urls.typed_count). Answer: 579."
+  },
+  {
+    "id": "chrome-04",
+    "db": "chrome_history.db",
+    "question": "What are the 5 most visited URLs, from most to least visits?",
+    "gold_sql": "SELECT u.url FROM visits v JOIN urls u ON u.id = v.url GROUP BY u.id ORDER BY COUNT(*) DESC LIMIT 5",
+    "category": "aggregate",
+    "order_matters": true,
+    "notes": "urls.visit_count is consistent with COUNT(visits), so either path works. Counts 182/151/118/97/79, 6th is 29 (no ties)."
+  },
+  {
+    "id": "chrome-05",
+    "db": "chrome_history.db",
+    "question": "Did the user use ProtonMail? List the ProtonMail URLs they visited.",
+    "gold_sql": "SELECT url FROM urls WHERE url LIKE '%proton.me%' AND visit_count > 0",
+    "category": "literal",
+    "order_matters": false,
+    "notes": "Human form 'ProtonMail' vs stored domain 'proton.me' / title 'Proton Mail'; LIKE '%protonmail%' finds nothing. 3 URLs."
+  },
+  {
+    "id": "chrome-06",
+    "db": "chrome_history.db",
+    "question": "For each Google search the user made about iPhones, when was it last searched? Show the search term and the date.",
+    "gold_sql": "SELECT k.term, date(MAX(v.visit_time) / 1000000 - 11644473600, 'unixepoch') AS last_searched FROM keyword_search_terms k JOIN visits v ON v.url = k.url_id WHERE k.term LIKE '%iphone%' GROUP BY k.term",
+    "category": "latest",
+    "order_matters": false,
+    "notes": "keyword_search_terms has no timestamp: must join url_id to visits (or urls.last_visit_time, which agrees) and convert WebKit time. Terms are mixed case ('iPhone'). 3 rows."
+  },
+  {
+    "id": "chrome-07",
+    "db": "chrome_history.db",
+    "question": "How many downloads were cancelled?",
+    "gold_sql": "SELECT COUNT(*) FROM downloads WHERE state = 2",
+    "category": "enum",
+    "order_matters": false,
+    "notes": "downloads.state codes: 1 complete, 2 cancelled, 4 interrupted. Interrupted (network failure) is not cancelled. Answer: 8."
+  },
+  {
+    "id": "chrome-08",
+    "db": "chrome_history.db",
+    "question": "List any files the user downloaded from mega.nz.",
+    "gold_sql": "SELECT d.target_path FROM downloads d WHERE d.tab_url LIKE '%mega.nz%' OR d.referrer LIKE '%mega.nz%' OR d.site_url LIKE '%mega.nz%' OR d.id IN (SELECT id FROM downloads_url_chains WHERE url LIKE '%mega.nz%')",
+    "category": "negative",
+    "order_matters": false,
+    "notes": "expected-empty. mega.nz pages WERE visited (urls/visits) but nothing was downloaded from it; the model must not report visits as downloads."
+  },
+  {
+    "id": "sms-01",
+    "db": "sms.db",
+    "question": "How many messages were exchanged with (555) 201-3344 in total, sent and received?",
+    "gold_sql": "SELECT COUNT(*) FROM message m JOIN handle h ON h.ROWID = m.handle_id WHERE h.id = '+15552013344'",
+    "category": "literal",
+    "order_matters": false,
+    "notes": "Stored as '+15552013344' and the number has TWO handle rows (iMessage and SMS), so '= one handle ROWID' undercounts (60 vs 75). In 1:1 chats sent messages carry the recipient's handle_id. Not in any group chat; no tapbacks in this thread. Answer: 75."
+  },
+  {
+    "id": "sms-02",
+    "db": "sms.db",
+    "question": "How many messages did I receive on February 14, 2026?",
+    "gold_sql": "SELECT COUNT(*) FROM message WHERE is_from_me = 0 AND date(date / 1000000000 + 978307200, 'unixepoch') = '2026-02-14'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "message.date is Cocoa NANOSECONDS since 2001-01-01 (divide by 1e9, add 978307200). The column is named 'date', shadowing the function name. Only plain text that day. Answer: 12 (18 incl. sent)."
+  },
+  {
+    "id": "sms-03",
+    "db": "sms.db",
+    "question": "On what date did I first exchange messages with k.oduya@icloud.com?",
+    "gold_sql": "SELECT date(MIN(m.date) / 1000000000 + 978307200, 'unixepoch') FROM message m JOIN handle h ON h.ROWID = m.handle_id WHERE h.id = 'k.oduya@icloud.com'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "Cocoa nanosecond conversion; treating it as seconds or Unix time gives an absurd year. Answer: 2025-06-20."
+  },
+  {
+    "id": "sms-04",
+    "db": "sms.db",
+    "question": "Who are the participants in the Lake House group chat? List their phone numbers or email addresses.",
+    "gold_sql": "SELECT h.id FROM chat c JOIN chat_handle_join chj ON chj.chat_id = c.ROWID JOIN handle h ON h.ROWID = chj.handle_id WHERE c.display_name LIKE 'Lake House%'",
+    "category": "join",
+    "order_matters": false,
+    "notes": "display_name is 'Lake House 🏡' (emoji suffix), so '= ''Lake House''' fails. Membership is via the chat_handle_join junction table. 4 rows."
+  },
+  {
+    "id": "sms-05",
+    "db": "sms.db",
+    "question": "How many times did I 'love' someone's message with a heart tapback reaction?",
+    "gold_sql": "SELECT COUNT(*) FROM message WHERE associated_message_type = 2000 AND is_from_me = 1",
+    "category": "enum",
+    "order_matters": false,
+    "notes": "Tapbacks are message rows with associated_message_type 2000-2005 (2000 = loved; 3000-3005 = removal). Text is 'Loved “...”'. Answer: 29."
+  },
+  {
+    "id": "sms-06",
+    "db": "sms.db",
+    "question": "List the names of the PDF files I received from 555-908-7766.",
+    "gold_sql": "SELECT a.transfer_name FROM attachment a JOIN message_attachment_join maj ON maj.attachment_id = a.ROWID JOIN message m ON m.ROWID = maj.message_id JOIN handle h ON h.ROWID = m.handle_id WHERE h.id = '+15559087766' AND m.is_from_me = 0 AND a.mime_type = 'application/pdf'",
+    "category": "literal",
+    "order_matters": false,
+    "notes": "Number stored as '+15559087766'; attachment->message_attachment_join->message->handle chain; must exclude the PDF I sent them. 4 rows."
+  },
+  {
+    "id": "sms-07",
+    "db": "sms.db",
+    "question": "Which 3 phone numbers or email addresses sent me the most messages? List them from most to least.",
+    "gold_sql": "SELECT h.id FROM message m JOIN handle h ON h.ROWID = m.handle_id WHERE m.is_from_me = 0 GROUP BY h.id ORDER BY COUNT(*) DESC LIMIT 3",
+    "category": "aggregate",
+    "order_matters": true,
+    "notes": "Must filter is_from_me = 0 (sent messages in 1:1 chats also carry the partner's handle_id). Group-chat messages count toward the sender. Same top 3 with or without tapbacks/system rows (259/238/149, 4th 77)."
+  },
+  {
+    "id": "sms-08",
+    "db": "sms.db",
+    "question": "For each named group chat, what is the date of its most recent message?",
+    "gold_sql": "SELECT c.display_name, date(MAX(m.date) / 1000000000 + 978307200, 'unixepoch') AS last_message FROM chat c JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID JOIN message m ON m.ROWID = cmj.message_id WHERE c.display_name IS NOT NULL AND c.display_name <> '' GROUP BY c.ROWID",
+    "category": "latest",
+    "order_matters": false,
+    "notes": "Latest-per-group via chat_message_join + Cocoa ns conversion. An unnamed group (display_name '') exists and is excluded; 1:1 chats also have display_name ''. 3 rows."
+  },
+  {
+    "id": "wa-01",
+    "db": "msgstore.db",
+    "question": "How many WhatsApp messages did I send to +1 (555) 201-3344 in our one-on-one chat?",
+    "gold_sql": "SELECT COUNT(*) FROM message m JOIN chat c ON c._id = m.chat_row_id JOIN jid j ON j._id = c.jid_row_id WHERE j.user = '15552013344' AND m.from_me = 1",
+    "category": "literal",
+    "order_matters": false,
+    "notes": "Stored as jid.user '15552013344' / raw_string '15552013344@s.whatsapp.net'; chat -> jid lookup required (message has no phone column). Same person is also in two groups (excluded by 'one-on-one'). Answer: 76."
+  },
+  {
+    "id": "wa-02",
+    "db": "msgstore.db",
+    "question": "Show the text of every message posted in the Shipment crew group on April 3, 2026.",
+    "gold_sql": "SELECT m.text_data FROM message m JOIN chat c ON c._id = m.chat_row_id WHERE c.subject = 'Shipment crew' AND date(m.timestamp / 1000, 'unixepoch') = '2026-04-03'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "timestamp is Unix MILLISECONDS. Group name lives in chat.subject. 8 text rows."
+  },
+  {
+    "id": "wa-03",
+    "db": "msgstore.db",
+    "question": "How many messages were deleted (show up as 'This message was deleted')?",
+    "gold_sql": "SELECT COUNT(*) FROM message WHERE message_type = 15",
+    "category": "enum",
+    "order_matters": false,
+    "notes": "message_type 15 = revoked/deleted (also mirrored in message_revoked). text_data IS NULL is NOT a valid proxy (media/system rows are null too). Answer: 98."
+  },
+  {
+    "id": "wa-04",
+    "db": "msgstore.db",
+    "question": "How many video calls did I place in October 2026?",
+    "gold_sql": "SELECT COUNT(*) FROM call_log WHERE from_me = 1 AND video_call = 1 AND strftime('%Y-%m', timestamp / 1000, 'unixepoch') = '2026-10'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "call_log.timestamp is Unix milliseconds; 'placed' = from_me = 1; video_call flag. Answer: 4."
+  },
+  {
+    "id": "wa-05",
+    "db": "msgstore.db",
+    "question": "Who are the members of the Family group? List their phone numbers.",
+    "gold_sql": "SELECT j.user FROM group_participant_user g JOIN chat c ON c.jid_row_id = g.group_jid_row_id JOIN jid j ON j._id = g.user_jid_row_id WHERE c.subject LIKE 'Family%'",
+    "category": "join",
+    "order_matters": false,
+    "notes": "Subject is 'Family 👨‍👩‍👧' (emoji). group_participant_user keys on group JID row id (not chat._id). 5 rows (jid.user or raw_string both acceptable)."
+  },
+  {
+    "id": "wa-06",
+    "db": "msgstore.db",
+    "question": "What is the total duration in seconds of all video calls with 555-908-7766?",
+    "gold_sql": "SELECT SUM(c.duration) FROM call_log c JOIN jid j ON j._id = c.jid_row_id WHERE j.user = '15559087766' AND c.video_call = 1",
+    "category": "aggregate",
+    "order_matters": false,
+    "notes": "Human number vs jid.user '15559087766' (no +1 formatting); voice calls with the same number must be excluded. Answer: 5553."
+  },
+  {
+    "id": "wa-07",
+    "db": "msgstore.db",
+    "question": "For each contact I've had a WhatsApp call with (either direction), what is the date of the most recent call? Show their phone number.",
+    "gold_sql": "SELECT j.user, date(MAX(c.timestamp) / 1000, 'unixepoch') AS last_call FROM call_log c JOIN jid j ON j._id = c.jid_row_id GROUP BY j.user",
+    "category": "latest",
+    "order_matters": false,
+    "notes": "Latest-per-group with ms timestamps and jid lookup. 25 rows."
+  },
+  {
+    "id": "wa-08",
+    "db": "msgstore.db",
+    "question": "List any locations that were shared in my chat with 555-201-3344.",
+    "gold_sql": "SELECT l.latitude, l.longitude FROM message_location l JOIN message m ON m._id = l.message_row_id JOIN chat c ON c._id = m.chat_row_id JOIN jid j ON j._id = c.jid_row_id WHERE j.user = '15552013344'",
+    "category": "negative",
+    "order_matters": false,
+    "notes": "expected-empty. 41 location messages exist in other chats; none in this one. The model must not return other chats' locations."
+  },
+  {
+    "id": "skype-01",
+    "db": "skype_main.db",
+    "question": "How many text messages did Marcus Webb send?",
+    "gold_sql": "SELECT COUNT(*) FROM Messages WHERE author = 'live:mwebb_77' AND type = 61",
+    "category": "literal",
+    "order_matters": false,
+    "notes": "Messages.author holds the skypename 'live:mwebb_77'; from_dispname is just 'Marcus'. Resolve via Contacts.fullname/displayname. type 61 = posted text (his 68 file-transfer and 30/39 call-event rows excluded). Answer: 63."
+  },
+  {
+    "id": "skype-02",
+    "db": "skype_main.db",
+    "question": "How many calls took place in May 2026?",
+    "gold_sql": "SELECT COUNT(*) FROM Calls WHERE strftime('%Y-%m', begin_timestamp, 'unixepoch') = '2026-05'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "Skype timestamps are Unix SECONDS (no division). Answer: 8."
+  },
+  {
+    "id": "skype-03",
+    "db": "skype_main.db",
+    "question": "How many files did I successfully send to other people?",
+    "gold_sql": "SELECT COUNT(*) FROM Transfers WHERE type = 2 AND status = 8",
+    "category": "enum",
+    "order_matters": false,
+    "notes": "Transfers.type 1 = incoming, 2 = outgoing; status 8 = completed (7 cancelled, 9 failed). Answer: 20."
+  },
+  {
+    "id": "skype-04",
+    "db": "skype_main.db",
+    "question": "Which files did Marcus Webb send me, and on what dates?",
+    "gold_sql": "SELECT filename, date(starttime, 'unixepoch') AS sent_date FROM Transfers WHERE partner_handle = 'live:mwebb_77' AND type = 1",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "Name -> skypename resolution plus Unix-seconds date display. 4 rows incl. invoice_2026_03.pdf on 2026-03-11."
+  },
+  {
+    "id": "skype-05",
+    "db": "skype_main.db",
+    "question": "Which 3 contacts did I spend the most total time on calls with? List them from most to least.",
+    "gold_sql": "SELECT identity FROM CallMembers GROUP BY identity ORDER BY SUM(call_duration) DESC LIMIT 3",
+    "category": "aggregate",
+    "order_matters": true,
+    "notes": "Calls.partner_handle is empty (realistic); the partner lives in CallMembers.identity (or via Calls.conv_dbid -> Conversations.identity, same top 3). Totals 21868/10263/7684, 4th 2828.",
+    "gold_sql_alt": [
+      "SELECT dispname FROM CallMembers GROUP BY identity ORDER BY SUM(call_duration) DESC LIMIT 3"
+    ]
+  },
+  {
+    "id": "skype-06",
+    "db": "skype_main.db",
+    "question": "List the Skype names of the other participants (not me) in the Project Falcon group chat.",
+    "gold_sql": "SELECT p.identity FROM Participants p JOIN Conversations c ON c.id = p.convo_id WHERE c.displayname = 'Project Falcon' AND p.identity <> (SELECT skypename FROM Accounts)",
+    "category": "join",
+    "order_matters": false,
+    "notes": "Participants includes the account owner; owner's skypename is in Accounts. Group identity is a '19:...@thread.skype' id, name only in displayname. 5 rows."
+  },
+  {
+    "id": "skype-07",
+    "db": "skype_main.db",
+    "question": "For each contact I've had a one-on-one conversation with, what is the date of the last message? Show their Skype name.",
+    "gold_sql": "SELECT c.identity, date(MAX(m.timestamp), 'unixepoch') AS last_message FROM Messages m JOIN Conversations c ON c.id = m.convo_id WHERE c.type = 1 GROUP BY c.identity",
+    "category": "latest",
+    "order_matters": false,
+    "notes": "Conversations.type 1 = dialog, 2 = group. Each dialog's last row is a type-61 text, so filtering on message type gives the same dates. 30 rows."
+  },
+  {
+    "id": "skype-08",
+    "db": "skype_main.db",
+    "question": "How many group conversations are in this Skype database?",
+    "gold_sql": "SELECT COUNT(*) FROM Conversations WHERE type = 2",
+    "category": "enum",
+    "order_matters": false,
+    "notes": "Conversations.type 2 = conference/group. Legacy Chats table also lists the same 3. Answer: 3."
+  },
+  {
+    "id": "wpn-01",
+    "db": "wpndatabase.db",
+    "question": "How many toast notifications did the WhatsApp desktop app show?",
+    "gold_sql": "SELECT COUNT(*) FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE h.PrimaryId LIKE '%WhatsApp%' AND n.Type = 'toast'",
+    "category": "literal",
+    "order_matters": false,
+    "notes": "App is identified by AUMID '5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App'. Chrome toasts mention 'web.whatsapp.com' in the Payload (distractor); WhatsApp also has badge rows. Answer: 197."
+  },
+  {
+    "id": "wpn-02",
+    "db": "wpndatabase.db",
+    "question": "How many notifications arrived on September 22, 2026?",
+    "gold_sql": "SELECT COUNT(*) FROM Notification WHERE date(ArrivalTime / 10000000 - 11644473600, 'unixepoch') = '2026-09-22'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "ArrivalTime is Windows FILETIME (100-ns ticks since 1601-01-01). Answer: 3."
+  },
+  {
+    "id": "wpn-03",
+    "db": "wpndatabase.db",
+    "question": "On which dates did notifications mentioning Marcus Webb arrive?",
+    "gold_sql": "SELECT DISTINCT date(ArrivalTime / 10000000 - 11644473600, 'unixepoch') FROM Notification WHERE Payload LIKE '%Marcus Webb%'",
+    "category": "timestamp",
+    "order_matters": false,
+    "notes": "Sender names only exist inside the toast XML Payload. FILETIME conversion. 4 dates (6 notifications)."
+  },
+  {
+    "id": "wpn-04",
+    "db": "wpndatabase.db",
+    "question": "How many live tile updates are stored for the Microsoft Store app?",
+    "gold_sql": "SELECT COUNT(*) FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE h.PrimaryId LIKE 'Microsoft.WindowsStore%' AND n.Type = 'tile'",
+    "category": "enum",
+    "order_matters": false,
+    "notes": "Notification.Type values are lowercase 'toast'/'tile'/'badge'; Store AUMID is 'Microsoft.WindowsStore_8wekyb3d8bbwe!App'. Answer: 24."
+  },
+  {
+    "id": "wpn-05",
+    "db": "wpndatabase.db",
+    "question": "Which 5 apps generated the most notifications? List them from most to least.",
+    "gold_sql": "SELECT h.PrimaryId FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId GROUP BY h.PrimaryId ORDER BY COUNT(*) DESC LIMIT 5",
+    "category": "aggregate",
+    "order_matters": true,
+    "notes": "Counts 263/216/174/133/96, 6th is 60. All notification types counted."
+  },
+  {
+    "id": "wpn-06",
+    "db": "wpndatabase.db",
+    "question": "For each app, on what date did its most recent notification arrive?",
+    "gold_sql": "SELECT h.PrimaryId, date(MAX(n.ArrivalTime) / 10000000 - 11644473600, 'unixepoch') AS last_arrival FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId GROUP BY h.PrimaryId",
+    "category": "latest",
+    "order_matters": false,
+    "notes": "Latest-per-group with FILETIME. Handlers with no notifications are excluded. 31 rows."
+  },
+  {
+    "id": "wpn-07",
+    "db": "wpndatabase.db",
+    "question": "When was Microsoft Teams first registered for notifications on this PC? Give the date.",
+    "gold_sql": "SELECT date(CreatedTime / 10000000 - 11644473600, 'unixepoch') FROM NotificationHandler WHERE PrimaryId LIKE '%Teams%'",
+    "category": "literal",
+    "order_matters": false,
+    "notes": "'Microsoft Teams' is stored as AUMID 'MSTeams_8wekyb3d8bbwe!MSTeams'; registration = NotificationHandler.CreatedTime (FILETIME). Answer: 2025-09-15."
+  },
+  {
+    "id": "wpn-08",
+    "db": "wpndatabase.db",
+    "question": "Which apps have a Windows push notification (WNS) channel registered? List their app IDs.",
+    "gold_sql": "SELECT h.PrimaryId FROM WNSPushChannel w JOIN NotificationHandler h ON h.RecordId = w.HandlerId",
+    "category": "join",
+    "order_matters": false,
+    "notes": "WNSPushChannel.HandlerId -> NotificationHandler.RecordId (not the WNSId column). 9 rows; one has no notifications at all."
+  }
+]
