@@ -489,7 +489,12 @@ def build_error_correction_prompt(error_msg, failed_sql, schema_context, structu
     """
     # Classify error type for targeted guidance
     error_upper = str(error_msg).upper()
-    if "NO SUCH COLUMN" in error_upper:
+    if "SHOULD THIS BE A STRING LITERAL" in error_upper:
+        # Double-quoted string literals are disabled (database.py): "sent"
+        # means a column named sent, not the text 'sent'.
+        hint = ("A string value was written in double quotes. In SQLite, double quotes mean an "
+                "identifier (column/table name) — write string values in single quotes: 'value'.")
+    elif "NO SUCH COLUMN" in error_upper:
         hint = "Check column names against the schema — the column may be misspelled or belong to a different table."
     elif "NO SUCH TABLE" in error_upper:
         hint = "Check table names against the schema — the table may be misspelled."
@@ -623,6 +628,7 @@ Rules:
 
 SQLite specifics:
 - Double-quote identifiers containing spaces or keywords: "column name". Never backticks or [brackets].
+- String values always use single quotes: WHERE status = 'sent'. Double quotes are only for identifiers — "sent" means a column named sent.
 - Dates/times: use strftime(), date(), datetime(), unixepoch(). SQLite has no DATE_FORMAT, GETDATE, or NOW().
 - Concatenate strings with ||; SQLite has no CONCAT().
 - LIKE is already case-insensitive for ASCII text — no LOWER() needed for simple matches.
@@ -726,6 +732,11 @@ def stream_llm_response(messages_to_send, provider, model=None):
 
     Yields framed SSE text ready for a text/event-stream response:
         event: token  →  data: {"chunk": "<text>"}
+        event: thinking → data: {"chunk": "<text>"}  (reasoning models: the
+                          model's thinking, streamed separately from the
+                          answer. Forwarding it keeps bytes flowing to the
+                          browser — dropping it left the client silent for
+                          the whole reasoning phase, tripping its watchdog.)
         event: done   →  data: {"token_usage": <obj|null>}
         event: error  →  data: {"message": "<text>"}
         : keep-alive  →  comment line; silently ignored by SSE clients,
@@ -741,6 +752,7 @@ def stream_llm_response(messages_to_send, provider, model=None):
             token_usage = None
             done_sent = False
             tokens_emitted = False
+            thinking_emitted = False
 
             # Provider lines are pumped through a queue by a reader thread so
             # keep-alives flow even while the provider is completely silent —
@@ -766,7 +778,12 @@ def stream_llm_response(messages_to_send, provider, model=None):
                             logger.error(f"{config['label']} stream error: {msg}")
                             yield f"event: error\ndata: {json.dumps({'message': msg})}\n\n"
                             return
-                        content = data.get('message', {}).get('content', '')
+                        message = data.get('message', {})
+                        thinking = message.get('thinking', '')
+                        if thinking:
+                            thinking_emitted = True
+                            yield f"event: thinking\ndata: {json.dumps({'chunk': thinking})}\n\n"
+                        content = message.get('content', '')
                         if content:
                             tokens_emitted = True
                             yield f"event: token\ndata: {json.dumps({'chunk': content})}\n\n"
@@ -815,6 +832,11 @@ def stream_llm_response(messages_to_send, provider, model=None):
 
                         if 'choices' in json_data and json_data['choices']:
                             delta = json_data['choices'][0].get('delta', {})
+                            # LM Studio: reasoning_content; Ollama's OpenAI layer: reasoning
+                            thinking_chunk = delta.get('reasoning_content') or delta.get('reasoning') or ''
+                            if thinking_chunk:
+                                thinking_emitted = True
+                                yield f"event: thinking\ndata: {json.dumps({'chunk': thinking_chunk})}\n\n"
                             content_chunk = delta.get('content', '')
                             if content_chunk:
                                 tokens_emitted = True
@@ -833,7 +855,11 @@ def stream_llm_response(messages_to_send, provider, model=None):
                 else:
                     label = config['label']
                     logger.error(f"{label} stream ended with no content and no terminal signal")
-                    msg = f"{label} returned no response. Check the {label} server log for errors."
+                    if thinking_emitted:
+                        msg = (f"The model stopped while still thinking and never wrote an answer. "
+                               f"Check the {label} server log, or the max-tokens / context-length settings.")
+                    else:
+                        msg = f"{label} returned no response. Check the {label} server log for errors."
                     yield f"event: error\ndata: {json.dumps({'message': msg})}\n\n"
 
     except requests.exceptions.Timeout:

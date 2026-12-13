@@ -835,3 +835,105 @@ class TestChatStreamOutcomeFeedback:
         assert '[Query outcome: 1 rows returned]' in assistant_msgs[0]['content']
         assert '<<UNTRUSTED_DATA' in assistant_msgs[0]['content']
         assert 'name=Alice' in assistant_msgs[0]['content']
+
+
+# --- v3.18.0: query hardening at the route level -----------------------------
+
+import yoursqlfriend.app as app_module  # noqa: E402
+from yoursqlfriend.database import QueryInterrupted  # noqa: E402
+
+
+class TestExecuteSQLHardening:
+    @patch('yoursqlfriend.app.call_llm_non_streaming')
+    def test_authorizer_denial_is_403_and_never_auto_corrected(self, mock_llm, client, temp_db):
+        """PRAGMA user_version = 5 passes the keyword pre-filter but is a
+        write — the authorizer blocks it, and it must not reach the LLM."""
+        _load_db(client, temp_db)
+        resp = client.post('/execute_sql', json={'sql_query': 'PRAGMA user_version = 5'})
+        assert resp.status_code == 403
+        assert 'read-only policy' in resp.get_json()['error']
+        mock_llm.assert_not_called()
+
+    @patch('yoursqlfriend.app.call_llm_non_streaming')
+    @patch('yoursqlfriend.app.execute_and_parse_query',
+           side_effect=QueryInterrupted('timeout', 120))
+    def test_timeout_is_408_and_never_auto_corrected(self, mock_exec, mock_llm, client, temp_db):
+        _load_db(client, temp_db)
+        resp = client.post('/execute_sql', json={'sql_query': 'SELECT * FROM users'})
+        assert resp.status_code == 408
+        body = resp.get_json()
+        assert body['interrupted'] == 'timeout' and 'timed out' in body['error']
+        mock_llm.assert_not_called()
+
+    @patch('yoursqlfriend.app.call_llm_non_streaming')
+    def test_cancel_reaches_running_query(self, mock_llm, client, temp_db):
+        """execute_sql registers a cancel event that /cancel_query can set;
+        the registry is cleaned up afterwards."""
+        _load_db(client, temp_db)
+
+        def fake_exec(db_path, sql, cancel_event=None):
+            assert cancel_event in app_module._active_queries.values()
+            cancel_event.set()  # what /cancel_query does
+            raise QueryInterrupted('cancelled')
+
+        with patch('yoursqlfriend.app.execute_and_parse_query', side_effect=fake_exec):
+            resp = client.post('/execute_sql', json={'sql_query': 'SELECT * FROM users'})
+        assert resp.status_code == 409
+        assert resp.get_json()['interrupted'] == 'cancelled'
+        assert app_module._active_queries == {}
+        mock_llm.assert_not_called()
+
+    def test_cancel_query_sets_registered_event(self, client):
+        import threading
+        event = threading.Event()
+        with patch('yoursqlfriend.app._query_key', return_value='k'):
+            app_module._active_queries['k'] = event
+            try:
+                resp = client.post('/cancel_query', json={})
+            finally:
+                app_module._active_queries.pop('k', None)
+        assert resp.get_json() == {'cancelled': True}
+        assert event.is_set()
+
+    def test_cancel_query_without_running_query(self, client):
+        resp = client.post('/cancel_query', json={})
+        assert resp.status_code == 200
+        assert resp.get_json() == {'cancelled': False}
+
+    @patch('yoursqlfriend.app.build_schema_context', return_value=('', False))
+    @patch('yoursqlfriend.app.call_llm_non_streaming', return_value='{"sql": "SELECT name FROM users"}')
+    @patch('yoursqlfriend.app.resolve_provider_model', return_value=None)
+    def test_misspelled_quoted_column_triggers_correction(self, mock_resolve, mock_llm, mock_schema,
+                                                           client, temp_db):
+        """Before v3.18.0 "nme" silently became the string 'nme' and returned
+        wrong rows with no error; now it errors and auto-correction runs."""
+        _load_db(client, temp_db)
+        resp = client.post('/execute_sql', json={'sql_query': 'SELECT "nme" FROM users'})
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body['retried'] is True
+        assert [r['name'] for r in body['query_results']] == ['Alice', 'Bob']
+
+    def test_replace_function_executes(self, client, temp_db):
+        _load_db(client, temp_db)
+        resp = client.post('/execute_sql', json={
+            'sql_query': "SELECT replace(email, '@example.com', '') AS handle FROM users ORDER BY id"})
+        assert resp.status_code == 200
+        assert [r['handle'] for r in resp.get_json()['query_results']] == ['alice', 'bob']
+
+
+class TestCorrectionUsesChatProvider:
+    @patch('yoursqlfriend.app.build_schema_context', return_value=('', False))
+    @patch('yoursqlfriend.app.call_llm_non_streaming', return_value='{"sql": "SELECT * FROM users"}')
+    @patch('yoursqlfriend.app.stream_llm_response', return_value=iter([]))
+    @patch('yoursqlfriend.app.resolve_provider_model', return_value='qwen')
+    @patch('yoursqlfriend.app.check_ollama_available', return_value=(True, ['qwen']))
+    def test_ollama_chat_means_ollama_correction(self, mock_avail, mock_resolve, mock_stream,
+                                                 mock_llm, mock_schema, client, temp_db):
+        """Auto-correction read a session key nothing ever set, so it always
+        called LM Studio — even for users chatting through Ollama."""
+        _load_db(client, temp_db)
+        client.post('/chat_stream', json={'message': 'hi', 'provider': 'ollama'}).get_data()
+        resp = client.post('/execute_sql', json={'sql_query': 'SELECT * FROM nonexistent_table'})
+        assert resp.status_code == 200
+        assert mock_llm.call_args.kwargs['provider'] == 'ollama'

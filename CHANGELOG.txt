@@ -1,5 +1,59 @@
 CHANGELOG
 
+### v3.18.0 - Evidence integrity & query hardening (Dec 2026)
+
+Tier 1 of the Dec 2026 architecture review: correctness and security bugs,
+each reproduced first, then fixed and covered by regression tests.
+
+#### Silent wrong answers
+- **Misspelled quoted columns no longer return garbage.** SQLite's "double-
+  quoted string literal" quirk turned an unknown `"column"` into the string
+  'column': `GROUP BY "sendr"` returned one bogus row, `WHERE "sendr" = 'x'`
+  returned 0 rows, `ORDER BY "timestamp"` silently didn't sort — with no
+  error, so auto-correction never ran. It is now disabled per connection;
+  these raise "no such column" and get corrected. The system prompt and the
+  correction hints now tell the model: string values in single quotes.
+- **CSV import no longer alters values.** pandas type inference turned
+  `0612345678` into `612345678.0` and ZIP `02134` into `2134.0`. The new
+  stdlib importer is lossless by construction: INTEGER/REAL only when every
+  value round-trips exactly, otherwise TEXT. Empty fields are NULL.
+- **64-bit IDs display exactly.** Integers beyond 2^53 were rounded by the
+  browser's JSON parser (two different call IDs both showed as …680). They
+  are now sent as exact strings; Row Inspector lookups still match.
+
+#### Security
+- **SQLite authorizer is the read-only boundary.** Every statement is checked
+  at compile time against an allowlist (reads, functions, introspection
+  pragmas). The keyword list stays as a readable-error pre-filter.
+- **`replace()` works again.** The keyword pre-filter blocked the core string
+  function along with `REPLACE INTO`; only the statement form is blocked now.
+- **`.sql` imports can't write files elsewhere.** `VACUUM INTO '<path>'` in an
+  uploaded dump wrote a database file to an arbitrary location. Blocked by
+  keyword and by an import-time authorizer (attach/trigger/extension denied).
+
+#### Reliability
+- **Queries have a timeout and a working Stop.** A runaway query (e.g. a
+  cross join on a big evidence DB) used to pin a thread and a CPU core
+  forever. Queries now stop after `QUERY_TIMEOUT` seconds (default 120,
+  env-overridable), and the Stop button cancels a running query within
+  milliseconds. Interrupted queries are never sent to auto-correction.
+  Search All Tables honours the same timeout.
+- **Reasoning models no longer trip "Connection Lost".** Thinking tokens
+  (LM Studio `reasoning_content`, Ollama `thinking`) were dropped, so the
+  browser received nothing for the whole reasoning phase and its 90s
+  watchdog could fire. They now stream as `event: thinking`; the status bar
+  shows "Thinking… (N tokens)". Inline `<think>` blocks are stripped before
+  display, save and SQL extraction.
+- **Auto-correction uses the chat's provider.** It read a session key nothing
+  ever set, so Ollama users' corrections always went to LM Studio.
+
+#### Requirements
+- **Python 3.12+ is now required** (3.10 reached end-of-life in Oct 2026;
+  the quoted-identifier fix needs sqlite3's `setconfig`). Users on an older
+  Python stay on v3.17.1 until they upgrade Python and reinstall.
+- **pandas removed:** about 120 MB less to install, faster startup.
+- 52 new regression tests (316 total).
+
 ### v3.17.1 - Lost user messages no longer poison the conversation (Jul 2026)
 
 After one successful question, every follow-up silently got no reply. Root

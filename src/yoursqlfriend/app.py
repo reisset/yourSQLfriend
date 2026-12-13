@@ -34,6 +34,7 @@ from yoursqlfriend.database import (
     get_readonly_connection, execute_and_parse_query, calculate_file_hash,
     validate_upload_file, convert_csv_to_sqlite, execute_sql_file,
     build_rich_schema, jsonsafe_row,
+    QueryInterrupted, QUERY_TIMEOUT_SECONDS, is_authorizer_denial,
 )
 from yoursqlfriend.llm import (
     LLM_API_URL, OLLAMA_URL, OLLAMA_MODEL,
@@ -184,6 +185,7 @@ def _reject_cross_site_posts():
 
 # LLM Provider Configuration
 LLM_PROVIDER = os.environ.get('LLM_PROVIDER', 'lmstudio')  # 'lmstudio' or 'ollama'
+KNOWN_PROVIDERS = ('lmstudio', 'ollama')
 
 # --- Constants ---
 MAX_HISTORY_MESSAGES = 20
@@ -485,6 +487,10 @@ def chat_stream():
 
     user_message = data.get('message')
     provider = data.get('provider', session.get('llm_provider', LLM_PROVIDER))
+    if provider in KNOWN_PROVIDERS:
+        # Remembered for /execute_sql's auto-correction, which has no provider
+        # in its request — without this it always fell back to LM Studio.
+        session['llm_provider'] = provider
     db_filepath = session.get('db_filepath')
     chat_history = session.get('chat_history', [])
 
@@ -589,6 +595,38 @@ def save_assistant_message():
 MAX_SQL_CORRECTION_ROUNDS = 2
 
 
+# --- Query cancellation ---
+# One in-flight /execute_sql per browser session; /cancel_query sets its
+# event and the SQLite progress handler stops the query within milliseconds.
+_active_queries = {}  # session id -> threading.Event
+_active_queries_lock = threading.Lock()
+
+
+def _query_key():
+    return getattr(session, 'sid', None) or 'default'
+
+
+@app.route('/cancel_query', methods=['POST'])
+def cancel_query():
+    """Stop the running /execute_sql for this session (Stop button)."""
+    with _active_queries_lock:
+        event = _active_queries.get(_query_key())
+    if event is not None:
+        event.set()
+        logger.info("Query cancel requested by user")
+    return jsonify({'cancelled': event is not None})
+
+
+def _interrupted_response(err):
+    logger.warning(f"Query interrupted ({err.reason}): {err}")
+    status = 408 if err.reason == 'timeout' else 409
+    return jsonify({'error': str(err), 'interrupted': err.reason}), status
+
+
+AUTHORIZER_DENIED_MESSAGE = ("Security Warning: the query uses an operation outside the read-only "
+                             "policy and was blocked.")
+
+
 @app.route('/execute_sql', methods=['POST'])
 def execute_sql():
     data = request.json
@@ -596,6 +634,19 @@ def execute_sql():
         logger.warning("Execute SQL attempt with invalid JSON body")
         return jsonify({'error': 'Invalid request body'}), 400
 
+    cancel_event = threading.Event()
+    key = _query_key()
+    with _active_queries_lock:
+        _active_queries[key] = cancel_event
+    try:
+        return _execute_sql(data, cancel_event)
+    finally:
+        with _active_queries_lock:
+            if _active_queries.get(key) is cancel_event:
+                del _active_queries[key]
+
+
+def _execute_sql(data, cancel_event):
     sql_query = data.get('sql_query')
     db_filepath = session.get('db_filepath')
     chat_history = session.get('chat_history', [])
@@ -614,7 +665,7 @@ def execute_sql():
         return jsonify({'error': error_msg}), 403
 
     try:
-        results_dict, truncated = execute_and_parse_query(db_filepath, sql_query)
+        results_dict, truncated = execute_and_parse_query(db_filepath, sql_query, cancel_event=cancel_event)
         logger.info(f"SQL Executed Successfully. Rows returned: {len(results_dict)}"
                     + (" (truncated)" if truncated else ""))
 
@@ -627,7 +678,14 @@ def execute_sql():
             'truncated': truncated
         })
 
+    except QueryInterrupted as qi:
+        # Timeout / user cancel: not a SQL mistake — never auto-correct it.
+        return _interrupted_response(qi)
+
     except sqlite3.Error as e:
+        if is_authorizer_denial(e):
+            logger.warning(f"SQL Blocked by authorizer: {e} | Query: {sql_query}")
+            return jsonify({'error': AUTHORIZER_DENIED_MESSAGE}), 403
         logger.warning(f"SQL Execution Error (will attempt correction): {e} | Query: {sql_query}")
 
         # Auto-correction: bounded execution-feedback loop. Each round feeds the
@@ -644,6 +702,8 @@ def execute_sql():
             failed_sql, last_error = sql_query, e
 
             for round_num in range(1, MAX_SQL_CORRECTION_ROUNDS + 1):
+                if cancel_event.is_set():
+                    raise QueryInterrupted('cancelled')
                 correction_prompt = build_error_correction_prompt(
                     str(last_error), failed_sql, schema_context,
                     structured=True, attempted_sql=attempted[:-1])
@@ -686,8 +746,11 @@ def execute_sql():
                     raise ValueError(f"Corrected SQL failed validation: {retry_error}")
 
                 try:
-                    results_dict, truncated = execute_and_parse_query(db_filepath, corrected_sql)
+                    results_dict, truncated = execute_and_parse_query(db_filepath, corrected_sql,
+                                                                      cancel_event=cancel_event)
                 except sqlite3.Error as round_error:
+                    if is_authorizer_denial(round_error):
+                        raise ValueError(f"Corrected SQL blocked by authorizer: {round_error}") from None
                     logger.warning(f"Correction round {round_num} failed: {round_error} | Query: {corrected_sql}")
                     attempted.append(corrected_sql)
                     failed_sql, last_error = corrected_sql, round_error
@@ -708,6 +771,9 @@ def execute_sql():
                 })
 
             raise ValueError(f"All {MAX_SQL_CORRECTION_ROUNDS} correction rounds failed")
+
+        except QueryInterrupted as qi:
+            return _interrupted_response(qi)
 
         except Exception as retry_error:
             logger.error(f"SQL auto-correction failed: {retry_error} | Original query: {sql_query}")
@@ -746,7 +812,7 @@ def search_all_tables():
 
     capped = False
     try:
-        with get_readonly_connection(db_filepath) as conn:
+        with get_readonly_connection(db_filepath, timeout=QUERY_TIMEOUT_SECONDS) as conn:
             cursor = conn.cursor()
 
             # Get all tables (skip internal SQLite tables)
@@ -824,6 +890,11 @@ def search_all_tables():
             'tables_with_matches': len(results),
             'capped': capped
         })
+
+    except QueryInterrupted:
+        logger.warning(f"Search All Tables timed out after {QUERY_TIMEOUT_SECONDS}s")
+        return jsonify({'error': f'Search timed out after {QUERY_TIMEOUT_SECONDS}s — '
+                                 'try a more specific search term.'}), 408
 
     except sqlite3.Error as e:
         logger.error(f"Search All Tables Error: {e}")

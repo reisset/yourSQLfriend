@@ -9,7 +9,7 @@ set -e
 
 PACKAGE="yoursqlfriend"
 MIN_PYTHON_MAJOR=3
-MIN_PYTHON_MINOR=10
+MIN_PYTHON_MINOR=12
 
 # --- Terminal colors ---
 if [ -t 1 ]; then
@@ -39,7 +39,7 @@ for arg in "$@"; do
     esac
 done
 
-# --- Find Python 3.10+ ---
+# --- Find Python 3.12+ ---
 info "Checking for Python ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}+..."
 
 PYTHON=""

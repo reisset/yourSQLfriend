@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 
 $Package = "yoursqlfriend"
 $MinPythonMajor = 3
-$MinPythonMinor = 10
+$MinPythonMinor = 12
 
 # --- Helper: run a native executable and return its exit code.
 #     Two PS 5.1 traps avoided here:
@@ -39,7 +39,7 @@ function Invoke-Native {
     }
 }
 
-# --- Find Python 3.10+ ---
+# --- Find Python 3.12+ ---
 Write-Host "==> Checking for Python ${MinPythonMajor}.${MinPythonMinor}+..." -ForegroundColor Green
 
 $Python = $null

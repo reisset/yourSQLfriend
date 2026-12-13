@@ -8,6 +8,8 @@ FORBIDDEN_QUERY_KEYWORDS = [
     "ATTACH", "DETACH", "REPLACE", "VACUUM",
     "SAVEPOINT", "RELEASE", "REINDEX"
 ]
+# Forbidden keywords that are also SQLite scalar functions.
+_ALSO_SQL_FUNCTIONS = {"REPLACE"}
 
 
 def strip_strings_and_comments(sql):
@@ -102,9 +104,16 @@ def validate_sql(sql):
         return False, "Security Warning: Multiple SQL statements are not allowed."
 
     # Rule 3: Strict blocklist of modification keywords (string/comment
-    # contents already removed, so data values can't false-positive)
+    # contents already removed, so data values can't false-positive).
+    # This is a readable-error pre-filter; the exact boundary is the SQLite
+    # authorizer in database.py.
     for keyword in FORBIDDEN_QUERY_KEYWORDS:
-        if re.search(r'\b' + keyword + r'\b', sql_for_analysis_upper):
+        pattern = r'\b' + keyword + r'\b'
+        if keyword in _ALSO_SQL_FUNCTIONS:
+            # replace(x, 'a', 'b') is a core string function — only the
+            # statement form (REPLACE INTO / WITH … REPLACE) is blocked.
+            pattern += r'(?!\s*\()'
+        if re.search(pattern, sql_for_analysis_upper):
             return False, f"Security Warning: Query contains forbidden keyword '{keyword}'."
 
     # Rule 4: Validate CTEs contain SELECT

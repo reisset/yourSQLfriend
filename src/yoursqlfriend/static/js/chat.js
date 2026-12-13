@@ -40,12 +40,13 @@ function parseFrame(frame) {
     return { event, data };
 }
 
-// Consume the SSE body: parse frames, dispatch token chunks to onToken,
-// call onFirstEvent once on the first real model event. onActivity fires on
-// EVERY received chunk — including keep-alive comments — so the caller can
-// re-arm its transport watchdog while a slow provider is still prefilling.
+// Consume the SSE body: parse frames, dispatch token chunks to onToken and
+// reasoning chunks to onThinking, call onFirstEvent once on the first real
+// model event. onActivity fires on EVERY received chunk — including
+// keep-alive comments — so the caller can re-arm its transport watchdog while
+// a slow provider is still prefilling.
 // Returns { tokenUsage, streamComplete }; throws on an error frame.
-async function readChatStream(response, { onToken, onFirstEvent, onActivity }) {
+async function readChatStream(response, { onToken, onThinking, onFirstEvent, onActivity }) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -77,6 +78,16 @@ async function readChatStream(response, { onToken, onFirstEvent, onActivity }) {
                     if (chunk) onToken(chunk);
                 } catch (e) {
                     console.warn('Failed to parse token frame:', e);
+                }
+            } else if (event === 'thinking') {
+                // Reasoning models think before answering — often for a long
+                // time. Not part of the answer; only drives the status line.
+                markFirstEvent();
+                try {
+                    const chunk = JSON.parse(data).chunk || '';
+                    if (chunk && onThinking) onThinking(chunk);
+                } catch (e) {
+                    console.warn('Failed to parse thinking frame:', e);
                 }
             } else if (event === 'done') {
                 markFirstEvent();
@@ -267,8 +278,21 @@ async function saveAssistantMessage(content, tokenUsage) {
 
 // --- Stop control ---
 
+// Some setups stream the model's reasoning inline as <think>…</think> instead
+// of a separate field. It is never part of the answer: strip it before
+// rendering, saving, or extracting SQL (a draft query inside the reasoning
+// must not be executed). An unclosed block means it's still thinking.
+export function stripThinkBlocks(text) {
+    return text.replace(/<think>[\s\S]*?(?:<\/think>|$)/g, '').replace(/^\s+/, '');
+}
+
 // Abort the in-flight stream (wired to the Send button while streaming).
+// Once the answer is in and its SQL is running, Stop cancels the query.
 export function stopGeneration() {
+    if (state.sqlRunning) {
+        fetchJson('/cancel_query', {}).catch(e => console.warn('Cancel query failed:', e));
+        return;
+    }
     const controller = state.activeStreamController;
     if (controller) {
         controller.abortCause = 'user';
@@ -352,6 +376,7 @@ export async function sendMessage() {
     armWatchdog(WATCHDOG_MS);
 
     let fullResponse = '';
+    let thinkingChunks = 0;
     let renderPending = false; // rAF gate — prevents O(n²) re-renders during streaming
 
     try {
@@ -378,13 +403,21 @@ export async function sendMessage() {
                 clearTimeout(prefillNoticeId); // model responded — drop the slow-prefill notice
                 armWatchdog(IDLE_WATCHDOG_MS); // switch to inter-token idle guard
             },
+            onThinking: () => {
+                armWatchdog(IDLE_WATCHDOG_MS);
+                thinkingChunks++;
+                shimmer.setNotice(`Thinking… (${thinkingChunks} tokens)`);
+            },
             onToken: (chunk) => {
                 armWatchdog(IDLE_WATCHDOG_MS);
+                if (thinkingChunks > 0 && !fullResponse) {
+                    shimmer.setNotice(`Thought for ${thinkingChunks} tokens — writing answer…`);
+                }
                 fullResponse += chunk;
                 if (!renderPending) {
                     renderPending = true;
                     requestAnimationFrame(() => {
-                        renderText(pText, fullResponse);
+                        renderText(pText, stripThinkBlocks(fullResponse));
                         chatHistory.scrollTop = chatHistory.scrollHeight;
                         renderPending = false;
                     });
@@ -393,6 +426,7 @@ export async function sendMessage() {
         });
 
         // Final render (ensures any last partial buffer is flushed)
+        fullResponse = stripThinkBlocks(fullResponse);
         renderText(pText, fullResponse);
 
         if (!streamComplete) {
@@ -427,7 +461,13 @@ export async function sendMessage() {
 
         // Execute SQL if present; capture timing + row count for the footer.
         const sqlStart = Date.now();
-        const sqlResult = await executeSqlAndRender(fullResponse, contentContainer);
+        state.sqlRunning = true;
+        let sqlResult;
+        try {
+            sqlResult = await executeSqlAndRender(fullResponse, contentContainer);
+        } finally {
+            state.sqlRunning = false;
+        }
         if (sqlResult && sqlResult.ran) {
             setFooterMetrics({
                 status: sqlResult.error ? 'error' : 'ready',
@@ -445,6 +485,7 @@ export async function sendMessage() {
         } else if (cause === 'user' || (cause === 'watchdog' && fullResponse)) {
             // Keep whatever streamed in; mark why it ended. SQL from a
             // truncated response is never executed.
+            fullResponse = stripThinkBlocks(fullResponse);
             renderText(pText, fullResponse);
             appendStoppedNote(contentContainer, cause === 'user'
                 ? '◼ generation stopped'

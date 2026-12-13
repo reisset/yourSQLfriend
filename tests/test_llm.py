@@ -1055,3 +1055,68 @@ class TestBuildLlmMessages:
 
     def test_assistant_only_history_yields_empty(self):
         assert build_llm_messages([self._assistant('a', 1)]) == []
+
+
+# --- v3.18.0: reasoning-model streams + DQS prompt guidance -------------------
+
+class TestThinkingStream:
+    """Reasoning models stream their thinking separately from the answer.
+    Dropping it left the browser with zero bytes for the whole reasoning
+    phase (no keep-alives either, since provider lines kept arriving), so
+    the 90s client watchdog fired 'Connection Lost' on long thinks."""
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_lmstudio_reasoning_content_forwarded(self, mock_post):
+        mock_post.return_value = _make_stream_mock([
+            b'data: {"choices": [{"delta": {"reasoning_content": "Let me think"}}]}',
+            b'data: {"choices": [{"delta": {"reasoning_content": " about it"}}]}',
+            b'data: {"choices": [{"delta": {"content": "Answer"}}]}',
+            b'data: [DONE]',
+        ])
+        frames = list(stream_llm_response([{'role': 'user', 'content': 'q'}], provider='lmstudio'))
+        events = [_parse_sse_frame(f)[0] for f in frames]
+        assert events == ['thinking', 'thinking', 'token', 'done']
+        assert json.loads(_parse_sse_frame(frames[0])[1])['chunk'] == 'Let me think'
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_openai_style_reasoning_field_forwarded(self, mock_post):
+        """Ollama's OpenAI-compatible layer names the field 'reasoning'."""
+        mock_post.return_value = _make_stream_mock([
+            b'data: {"choices": [{"delta": {"reasoning": "hmm"}}]}',
+            b'data: {"choices": [{"delta": {"content": "A"}}]}',
+            b'data: [DONE]',
+        ])
+        frames = list(stream_llm_response([{'role': 'user', 'content': 'q'}], provider='lmstudio'))
+        assert [_parse_sse_frame(f)[0] for f in frames] == ['thinking', 'token', 'done']
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_ollama_native_thinking_forwarded(self, mock_post):
+        mock_post.return_value = _make_stream_mock([
+            b'{"message": {"thinking": "pondering", "content": ""}, "done": false}',
+            b'{"message": {"content": "Hi"}, "done": false}',
+            b'{"message": {"content": ""}, "done": true, "prompt_eval_count": 3, "eval_count": 2}',
+        ])
+        frames = list(stream_llm_response([{'role': 'user', 'content': 'q'}], provider='ollama', model='m'))
+        assert [_parse_sse_frame(f)[0] for f in frames] == ['thinking', 'token', 'done']
+
+    @patch('yoursqlfriend.llm.requests.post')
+    def test_thinking_without_answer_is_explained(self, mock_post):
+        mock_post.return_value = _make_stream_mock([
+            b'data: {"choices": [{"delta": {"reasoning_content": "thinking forever"}}]}',
+        ])
+        frames = list(stream_llm_response([{'role': 'user', 'content': 'q'}], provider='lmstudio'))
+        event, data = _parse_sse_frame(frames[-1])
+        assert event == 'error'
+        assert 'still thinking' in json.loads(data)['message']
+
+
+class TestDoubleQuoteGuidance:
+    def test_system_prompt_requires_single_quoted_strings(self):
+        prompt = build_system_prompt('')
+        assert "single quotes" in prompt and "WHERE status = 'sent'" in prompt
+
+    def test_correction_hint_for_double_quoted_string(self):
+        prompt = build_error_correction_prompt(
+            'no such column: "sent" - should this be a string literal in single-quotes?',
+            'SELECT * FROM m WHERE status = "sent"', '')
+        assert "write string values in single quotes" in prompt

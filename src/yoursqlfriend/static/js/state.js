@@ -7,6 +7,7 @@ export const state = {
     selectedOllamaModel: null,
     statusCheckInterval: null,
     activeStreamController: null,
+    sqlRunning: false,   // /execute_sql in flight — Stop cancels the query server-side
     inputHistory: [],
     historyIndex: -1,
     currentDraft: '',

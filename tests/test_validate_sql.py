@@ -1,6 +1,8 @@
 # Tests for validate_sql() and strip_strings_and_comments()
 # These functions are the security boundary between user input and database execution.
 
+import pytest
+
 from yoursqlfriend.validation import validate_sql, strip_strings_and_comments
 
 
@@ -314,3 +316,25 @@ class TestValidateSqlEdgeCases:
         valid, msg = validate_sql("/* nothing here */")
         assert not valid
         assert "must start with" in msg
+
+
+class TestReplaceFunctionAllowed:
+    """REPLACE is both a write statement and a core string function; only
+    the statement form may be blocked (v3.18.0)."""
+
+    @pytest.mark.parametrize('sql', [
+        "SELECT replace(phone, '-', '') FROM contacts",
+        "SELECT REPLACE (name, 'a', 'b') FROM t",
+        "SELECT upper(replace(replace(x, ' ', ''), '.', '')) FROM t",
+        "WITH c AS (SELECT replace(a, 'x', 'y') AS a FROM t) SELECT * FROM c",
+    ])
+    def test_function_form_allowed(self, sql):
+        assert validate_sql(sql) == (True, None)
+
+    @pytest.mark.parametrize('sql', [
+        "REPLACE INTO users VALUES (1, 'x')",
+        "WITH x AS (SELECT 1 AS id) REPLACE INTO users SELECT id, 'a' FROM x",
+    ])
+    def test_statement_form_blocked(self, sql):
+        valid, _ = validate_sql(sql)
+        assert not valid
